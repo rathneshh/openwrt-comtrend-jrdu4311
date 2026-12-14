@@ -1,0 +1,214 @@
+# Building JRDU4311 OpenWrt from Scratch on Ubuntu (22.04 / 24.04)
+
+This guide builds OpenWrt (Linux `6.18.41`, Stage P2) for the **Comtrend / Jio JRDU4311** completely from scratch on **Ubuntu 22.04 LTS** or **Ubuntu 24.04 LTS**, producing a standalone binaries directory ready for `rmdu-fwkit install-openwrt <binaries_dir>`.
+
+---
+
+## 1. Prerequisites & Disk Space
+
+Ensure at least **20 GiB** free disk space in your build directory (`df -h .`) and working internet access for the initial git clones and source tarballs.
+
+Install all OpenWrt and helper prerequisites:
+
+```sh
+sudo apt update
+sudo apt install -y \
+  build-essential git rsync libncurses-dev zlib1g-dev gawk flex bison \
+  gettext unzip bzip2 gzip wget file python3 perl
+```
+
+Verify key tool versions:
+
+```sh
+gcc --version | head -n 1
+python3 --version
+perl -MData::Dumper -MFindBin -MFile::Copy -MFile::Compare -MThread::Queue -MIPC::Cmd -e 'print "perl ok\n"'
+```
+
+Expected: `gcc` >= 10, `python3` >= 3.8, and `perl ok`.
+
+---
+
+## 2. Clone & Pin Upstream Sources
+
+Create a clean workspace (example: `~/jrdu4311-work`) and clone this release repo, upstream OpenWrt, and the `openwrt-ts7022` RTL8197F base overlay at their exact pinned commits:
+
+```sh
+mkdir -p ~/jrdu4311-work
+cd ~/jrdu4311-work
+
+# 1) Clone this release repository (or use your existing checkout)
+git clone <release-repo-url> rmdu-owrt-release
+
+# 2) Clone upstream OpenWrt at pinned commit 82e2e4f4...
+git clone https://github.com/openwrt/openwrt.git openwrt-jrdu4311
+git -C openwrt-jrdu4311 checkout 82e2e4f492d58b5b6afaf5b55d8286c58da9c224
+
+# 3) Clone RTL8197F target overlay at pinned commit 04eda804...
+git clone https://github.com/rastral-null/openwrt-ts7022.git openwrt-ts7022
+git -C openwrt-ts7022 checkout 04eda804c5a7e84dae79017207c92f544c84e58d
+```
+
+> **Note:** If you already cloned `rmdu-owrt-release`, copy or symlink it into `~/jrdu4311-work/rmdu-owrt-release` and omit the first `git clone`.
+
+---
+
+## 3. Apply RTL8197F Overlay & JRDU4311 Topic Patches
+
+Dry-run first, then apply both the `openwrt-ts7022` target overlay (`openwrt-upstream.patch` + `openwrt/` tree) and all 6 JRDU4311 topic patches (`patches/01`..`06`):
+
+```sh
+cd ~/jrdu4311-work/rmdu-owrt-release
+./tools/apply-patches.sh ../openwrt-jrdu4311 ../openwrt-ts7022
+```
+
+Expected output:
+
+```text
+Overlaying openwrt-ts7022 base into .../openwrt-jrdu4311...
+Checking JRDU4311 patches in .../openwrt-jrdu4311...
+Applying JRDU4311 patches...
+  applied 01-rtl819x-board-dts-and-pinmux.patch
+  applied 02-rtl819x-lzma-loader-and-spi-nand.patch
+  applied 03-rtl819x-eth-dsa-and-port-leds.patch
+  applied 04-rtl819x-image-sysupgrade-and-ubi.patch
+  applied 05-rtl819x-add-jrdu-poe-ro.patch
+  applied 06-rtl819x-add-luci-app-jrdu-poe.patch
+Done. Copy config/jrdu4311.diffconfig to .../openwrt-jrdu4311/.config and run 'make defconfig'.
+```
+
+---
+
+## 4. Configure & Install Pinned Feeds
+
+Write an explicit `feeds.conf` pinned to the verified `packages` and `luci` commits (do **not** rely on unpinned `feeds.conf.default`):
+
+```sh
+cat > ~/jrdu4311-work/openwrt-jrdu4311/feeds.conf <<'EOF'
+src-git packages https://git.openwrt.org/feed/packages.git^9bb7c9d0fba9cc8b4b04668a77e145510e346bf7
+src-git luci https://git.openwrt.org/project/luci.git^1c70b2b3d0185c394c3ac23de3086c8476e41b87
+EOF
+
+cd ~/jrdu4311-work/openwrt-jrdu4311
+./scripts/feeds update -a
+./scripts/feeds install -a
+```
+
+Verify the pinned feed revisions:
+
+```sh
+git -C ~/jrdu4311-work/openwrt-jrdu4311/feeds/packages rev-parse HEAD
+git -C ~/jrdu4311-work/openwrt-jrdu4311/feeds/luci rev-parse HEAD
+```
+
+Expected:
+- `9bb7c9d0fba9cc8b4b04668a77e145510e346bf7` (`packages`)
+- `1c70b2b3d0185c394c3ac23de3086c8476e41b87` (`luci`)
+
+---
+
+## 5. Apply `jrdu4311.diffconfig` & Run `make defconfig`
+
+Run this **after** `./scripts/feeds install -a` so LuCI and `iperf3` symbols stay enabled:
+
+```sh
+cd ~/jrdu4311-work/openwrt-jrdu4311
+cp ../rmdu-owrt-release/config/jrdu4311.diffconfig .config
+make defconfig
+```
+
+Verify critical configuration lines in `.config`:
+
+```sh
+grep -E '^(CONFIG_TARGET_rtl819x_rtl8197f_DEVICE_comtrend_jrdu4311|CONFIG_PACKAGE_jrdu-poe-ro|CONFIG_PACKAGE_luci-app-jrdu-poe|CONFIG_PACKAGE_luci|CONFIG_PACKAGE_iperf3)=' .config
+```
+
+Expected: all five symbols set to `=y`.
+
+---
+
+## 6. (Optional) Run `jrdu-poe-ro` Host Unit Test
+
+Verify the PoE telemetry JSON/CLI parser and strict 30-opcode whitelist locally (`0` failures required):
+
+```sh
+cd ~/jrdu4311-work/rmdu-owrt-release
+gcc -O2 -Wall -Wextra -Werror -I../openwrt-jrdu4311 tools/host_poe_ro_test.c -o /tmp/host_poe_ro_test
+/tmp/host_poe_ro_test && rm -f /tmp/host_poe_ro_test
+```
+
+Expected final line: `Summary: ... 0 failures`.
+
+---
+
+## 7. Download Tarballs & Build Firmware Images
+
+Download upstream package sources first, then run the parallel build:
+
+```sh
+cd ~/jrdu4311-work/openwrt-jrdu4311
+make -j"$(nproc)" download
+make -j"$(nproc)"
+```
+
+If a parallel build hits an intermittent race, inspect the exact error with:
+
+```sh
+make -j1 V=s
+```
+
+---
+
+## 8. Verify Built Outputs & Collect Standalone Binaries
+
+All outputs are emitted under `bin/targets/rtl819x/rtl8197f/`:
+
+```sh
+cd ~/jrdu4311-work/openwrt-jrdu4311/bin/targets/rtl819x/rtl8197f
+sha256sum -c sha256sums
+```
+
+Verify the Bank 2 kernel (`cr6c`) header and `factory.ubi` alignment:
+
+```sh
+~/jrdu4311-work/rmdu-owrt-release/tools/mkcr6c.py verify \
+  openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c
+
+python3 -c '
+import os, pathlib
+p = pathlib.Path("openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-factory.ubi")
+b = p.read_bytes()
+assert b[:4] == b"UBI#", "bad EC magic"
+assert b[2048:2052] == b"UBI!", "bad VID magic"
+assert len(b) % 131072 == 0 and len(b) <= 14 * 1024 * 1024
+print(f"factory.ubi OK: {len(b)} bytes ({len(b)//131072} PEBs)")
+'
+```
+
+### Reference Artifacts (Stage P2)
+
+| Artifact | Purpose | Reference Size |
+|---|---|---|
+| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c` | Bank 2 `cr6c` kernel (`mtd6` / `kernel`) | `2,182,114` B (`7cddcca4...811bd31a`) |
+| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-factory.ubi` | Initial Bank 2 UBI (`mtd7` `+0xA00000` / `ubi`) | `3,407,872` B (`26` PEBs, `0450ef01...cb9188d`) |
+| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin` | LuCI / `sysupgrade` tar archive | `5,222,668` B (`6aaa7851...54758`) |
+| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin` | UART / TFTP RAM-boot recovery image | `4,974,288` B (`b83ad501...527090`) |
+
+Copy the binaries into a standalone release directory (or pass `bin/targets/rtl819x/rtl8197f/` directly):
+
+```sh
+mkdir -p ~/jrdu4311-binaries
+cp -v \
+  openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c \
+  openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-factory.ubi \
+  openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin \
+  openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin \
+  sha256sums \
+  ~/jrdu4311-binaries/
+```
+
+Proceed to install over Ethernet with `rmdu-fwkit`:
+
+```sh
+./rmdu-fwkit install-openwrt ~/jrdu4311-binaries
+```

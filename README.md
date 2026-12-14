@@ -40,7 +40,9 @@ Mainline-oriented OpenWrt (Linux 6.18.41) port for the **Comtrend / Jio JRDU4311
 | `packages` feed | `https://git.openwrt.org/feed/packages.git` | `9bb7c9d0fba9cc8b4b04668a77e145510e346bf7` |
 | `luci` feed | `https://git.openwrt.org/project/luci.git` | `1c70b2b3d0185c394c3ac23de3086c8476e41b87` |
 
-### 2. Apply Patches & Build
+### 2. Build from Source
+
+Follow the complete step-by-step Ubuntu build guide in [BUILD.md](BUILD.md). Summary:
 
 ```sh
 git clone https://github.com/openwrt/openwrt.git openwrt-jrdu4311
@@ -49,13 +51,17 @@ git -C openwrt-jrdu4311 checkout 82e2e4f492d58b5b6afaf5b55d8286c58da9c224
 git clone https://github.com/rastral-null/openwrt-ts7022.git openwrt-ts7022
 git -C openwrt-ts7022 checkout 04eda804c5a7e84dae79017207c92f544c84e58d
 
-# Update ONLY packages and luci feeds to the pinned commits, then install iperf3 and luci:
-#   ./scripts/feeds update packages luci
-#   ./scripts/feeds install iperf3 luci luci-base luci-mod-admin-full luci-theme-bootstrap uhttpd rpcd
-
 ./tools/apply-patches.sh openwrt-jrdu4311 openwrt-ts7022
+
+cat > openwrt-jrdu4311/feeds.conf <<'EOF'
+src-git packages https://git.openwrt.org/feed/packages.git^9bb7c9d0fba9cc8b4b04668a77e145510e346bf7
+src-git luci https://git.openwrt.org/project/luci.git^1c70b2b3d0185c394c3ac23de3086c8476e41b87
+EOF
+(cd openwrt-jrdu4311 && ./scripts/feeds update -a && ./scripts/feeds install -a)
+
 cp config/jrdu4311.diffconfig openwrt-jrdu4311/.config
 make -C openwrt-jrdu4311 defconfig
+make -C openwrt-jrdu4311 -j"$(nproc)" download
 make -C openwrt-jrdu4311 -j"$(nproc)"
 ```
 
@@ -71,6 +77,7 @@ gcc -O2 -Wall -Wextra -Werror -Iopenwrt-jrdu4311 tools/host_poe_ro_test.c -o /tm
 - `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin`: `4,974,288` B (`0x004be6d0`), SHA-256 `b83ad501fb1d62812667b0f9f38c96c188ee5150bb200423505683e7c5527090`
 - `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin`: `5,222,668` B (`0x004fb10c`), SHA-256 `6aaa78513340ccea554fcb66e795723edc6049c8affc74f6eb5ca97a29754758`
 - `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c`: `2,182,114` B (`0x00214be2`), SHA-256 `7cddcca4449e58b7b1c74f349c04e63f8c5dede207777361aa2afbcd811bd31a`
+- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-factory.ubi`: `3,407,872` B (`26` PEBs), SHA-256 `0450ef01033e73638d2dd7d5709f76011b79b7939dbde097fb3cb198acb9188d`
 
 Verify any `.cr6c` file with:
 
@@ -80,9 +87,22 @@ Verify any `.cr6c` file with:
 
 ---
 
-## Fresh Install from a Factory Unit (Guided `jrdu-install.sh`)
+## Fresh Install (Zero-UART Sealed Box via `rmdu-fwkit`)
 
-Keep UART (`38400 8N1`) attached throughout initial installation. Connect your PC to a front port on `192.168.1.x` (during `<RealTek>` TFTP) and `192.168.10.2/24` (under OpenWrt).
+1. **Build from source** following [BUILD.md](BUILD.md) (outputs `openwrt-jrdu4311/bin/targets/rtl819x/rtl8197f/` or your copied binaries directory).
+2. **Install over Ethernet** (no UART required; detects factory VLAN 960 units, invokes `provision`, backs up `mtd0..mtd11` + `CFG` + `hw.bin`, verifies `v2r`/`BBT` zero bad-block remaps in Bank 2, flashes `ubi` + `kernel.cr6c`, flips `boot-cfg`, and verifies OpenWrt at `http://192.168.10.1`):
+
+```sh
+./rmdu-fwkit install-openwrt /path/to/binaries_dir
+```
+
+3. **Subsequent upgrades** use standard LuCI (`System -> Backup / Flash Firmware`) or CLI `sysupgrade /tmp/...-squashfs-sysupgrade.bin`.
+
+---
+
+## UART / RAM-Boot Recovery & Bad-Block Fallback (`tools/jrdu-install.sh`)
+
+Use this UART-guided path if `rmdu-fwkit install-openwrt` aborts due to a `v2r`/`BBT` remapped bad block in `0x03000000..0x05000000`, or when recovering via `<RealTek>`. Keep UART (`38400 8N1`) attached throughout; connect your PC to `192.168.1.x` (during `<RealTek>` TFTP) and `192.168.10.2/24` (under OpenWrt).
 
 ### Step 1: Stock Bank 0 Backup & `CFG` Prep
 
