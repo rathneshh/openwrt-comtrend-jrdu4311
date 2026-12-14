@@ -1,0 +1,714 @@
+Subject: [PATCH 4/6] rtl819x: add JRDU4311 UBI/cr6c image, sysupgrade, rtl819x-sum16, and network defaults
+---
+diff --git a/package/base-files/files/lib/upgrade/do_stage2 b/package/base-files/files/lib/upgrade/do_stage2
+old mode 100644
+new mode 100755
+diff --git a/package/base-files/files/lib/upgrade/stage2 b/package/base-files/files/lib/upgrade/stage2
+index afe9782..92d7419 100755
+--- a/package/base-files/files/lib/upgrade/stage2
++++ b/package/base-files/files/lib/upgrade/stage2
+@@ -73,21 +73,21 @@ switch_to_ramfs() {
+ 		exit 1
+ 	}
+ 
+-	# TS-7022/RTL8197F: старый корень остаётся смонтированным в /mnt.
+-	# PID 1 (upgraded) сидит в нём через chroot и держит его занятым, а
+-	# overlayfs держит верхний слой (/overlay) на jffs2. Ленивое снятие
+-	# (umount -l) убивает jffs2, когда его inode ещё заняты - "VFS: Busy
+-	# inodes after unmount of jffs2", - после чего ядро MIPS падает в oops
+-	# в show_raw_backtrace и обновление обрывается до записи флеша.
+-	# Обновлению нужна только флеш-память, а do_stage2 заканчивается
+-	# reboot -f: переводим старый корень в ro и больше его не трогаем.
+-	/bin/mount -o remount,ro /mnt 2>/dev/null
+-
+-	# /overlay (jffs2 на rootfs_data) тоже не снимаем, но переводим в ro:
+-	# remount дописывает грязные страницы, после чего platform_do_upgrade
+-	# может стирать rootfs_data, не опасаясь записи из старой ФС.
+-	grep -q ' /overlay ' /proc/mounts && \
+-		/bin/mount -o remount,ro /overlay 2>/dev/null
++	# TS-7022/RTL8197F uses jffs2 on overlay; lazy-unmounting jffs2 triggers
++	# "VFS: Busy inodes after unmount of jffs2" + MIPS oops, so keep it ro.
++	# On non-jffs2 targets (e.g. jrdu4311 ubifs + ubiblock squashfs), unmount
++	# innermost-first so ubiblock -r and ubirmvol rootfs_data never hit -EBUSY.
++	# Absent mounts on RAM-boot installer are ignored.
++	if grep -qE ' /(mnt/)?overlay jffs2 ' /proc/mounts; then
++		/bin/mount -o remount,ro /mnt 2>/dev/null || :
++		grep -q ' /overlay ' /proc/mounts && \
++			/bin/mount -o remount,ro /overlay 2>/dev/null || :
++	else
++		for mp in /mnt/overlay /mnt/rom /mnt /overlay; do
++			grep -q " $mp " /proc/mounts && \
++				(/bin/umount "$mp" 2>/dev/null || /bin/umount -l "$mp" 2>/dev/null || :)
++		done
++	fi
+ 
+ 	grep -e "^/dev/dm-.*" -e "^/dev/loop.*" /proc/mounts | while read bdev mp _r; do
+ 		umount $mp
+diff --git a/package/utils/rtl819x-sum16/Makefile b/package/utils/rtl819x-sum16/Makefile
+new file mode 100644
+index 0000000..b4a7754
+--- /dev/null
++++ b/package/utils/rtl819x-sum16/Makefile
+@@ -0,0 +1,38 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++include $(TOPDIR)/rules.mk
++
++PKG_NAME:=rtl819x-sum16
++PKG_RELEASE:=1
++PKG_LICENSE:=GPL-2.0-only
++
++include $(INCLUDE_DIR)/package.mk
++
++define Package/rtl819x-sum16
++  SECTION:=utils
++  CATEGORY:=Utilities
++  TITLE:=Streaming 16-bit BE modular sum checker for RTL819x sysupgrade
++  DEPENDS:=@TARGET_rtl819x
++endef
++
++define Package/rtl819x-sum16/description
++  Small streaming utility computing the 16-bit big-endian word sum modulo 65536
++  over stdin for cr6c and rootfs sysupgrade verification without temp files.
++endef
++
++define Build/Prepare
++	mkdir -p $(PKG_BUILD_DIR)
++	$(CP) ./src/* $(PKG_BUILD_DIR)/
++endef
++
++define Build/Compile
++	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -Wall -Wextra \
++		-o $(PKG_BUILD_DIR)/rtl819x-sum16 $(PKG_BUILD_DIR)/rtl819x-sum16.c
++endef
++
++define Package/rtl819x-sum16/install
++	$(INSTALL_DIR) $(1)/usr/bin
++	$(INSTALL_BIN) $(PKG_BUILD_DIR)/rtl819x-sum16 $(1)/usr/bin/
++endef
++
++$(eval $(call BuildPackage,rtl819x-sum16))
+diff --git a/package/utils/rtl819x-sum16/src/rtl819x-sum16.c b/package/utils/rtl819x-sum16/src/rtl819x-sum16.c
+new file mode 100644
+index 0000000..d611447
+--- /dev/null
++++ b/package/utils/rtl819x-sum16/src/rtl819x-sum16.c
+@@ -0,0 +1,100 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Streaming 16-bit big-endian modular sum checker for RTL819x cr6c / rootfs
++ * headers. Reads stdin, optionally limited to an exact byte count, sums all
++ * big-endian 16-bit words modulo 65536, and exits 0 iff total >= 2 bytes,
++ * even length, no short EOF, and sum == 0.
++ */
++
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++
++int main(int argc, char **argv)
++{
++	uint8_t buf[65536];
++	uint64_t expected = 0;
++	uint64_t total = 0;
++	uint32_t sum = 0;
++	uint8_t hi = 0;
++	int have_limit = 0;
++	int have_hi = 0;
++
++	if (argc > 2) {
++		fprintf(stderr, "usage: %s [byte_count]\n", argv[0]);
++		return 2;
++	}
++
++	if (argc == 2) {
++		char *end = NULL;
++		unsigned long long v;
++
++		if (argv[1][0] == '\0' || argv[1][0] == '-') {
++			fprintf(stderr, "invalid byte_count: %s\n", argv[1]);
++			return 2;
++		}
++		errno = 0;
++		v = strtoull(argv[1], &end, 0);
++		if (errno != 0 || !end || *end != '\0' || v < 2 || (v & 1ULL)) {
++			fprintf(stderr, "invalid byte_count: %s\n", argv[1]);
++			return 2;
++		}
++		expected = (uint64_t)v;
++		have_limit = 1;
++	}
++
++	for (;;) {
++		size_t want = sizeof(buf);
++		ssize_t n;
++		ssize_t i;
++
++		if (have_limit) {
++			uint64_t rem = expected - total;
++			if (rem == 0)
++				break;
++			if (rem < want)
++				want = (size_t)rem;
++		}
++
++		n = read(STDIN_FILENO, buf, want);
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			perror("read");
++			return 2;
++		}
++		if (n == 0)
++			break;
++
++		total += (uint64_t)n;
++		for (i = 0; i < n; i++) {
++			if (!have_hi) {
++				hi = buf[i];
++				have_hi = 1;
++			} else {
++				uint32_t word = ((uint32_t)hi << 8) | buf[i];
++				sum = (sum + word) & 0xffffU;
++				have_hi = 0;
++			}
++		}
++	}
++
++	if (total < 2 || have_hi) {
++		fprintf(stderr, "rtl819x-sum16: invalid/odd length %llu\n",
++			(unsigned long long)total);
++		return 1;
++	}
++	if (have_limit && total != expected) {
++		fprintf(stderr, "rtl819x-sum16: short EOF (%llu != %llu)\n",
++			(unsigned long long)total, (unsigned long long)expected);
++		return 1;
++	}
++	if (sum != 0) {
++		fprintf(stderr, "rtl819x-sum16: checksum mismatch (sum=0x%04x)\n", sum);
++		return 1;
++	}
++
++	return 0;
++}
+diff --git a/target/linux/rtl819x/base-files/etc/board.d/01_leds b/target/linux/rtl819x/base-files/etc/board.d/01_leds
+new file mode 100755
+index 0000000..482aaf2
+--- /dev/null
++++ b/target/linux/rtl819x/base-files/etc/board.d/01_leds
+@@ -0,0 +1,17 @@
++#!/bin/sh
++
++. /lib/functions/uci-defaults.sh
++
++board_config_update
++
++case "$(board_name)" in
++comtrend,jrdu4311)
++	for i in 1 2 3 4 5 6 7 8; do
++		ucidef_set_led_netdev "lan$i" "LAN$i" "green:lan-$i" "lan$i" "link"
++	done
++	;;
++esac
++
++board_config_flush
++
++exit 0
+diff --git a/target/linux/rtl819x/base-files/etc/board.d/02_network b/target/linux/rtl819x/base-files/etc/board.d/02_network
+index 2143648..af07f98 100755
+--- a/target/linux/rtl819x/base-files/etc/board.d/02_network
++++ b/target/linux/rtl819x/base-files/etc/board.d/02_network
+@@ -4,29 +4,37 @@
+ 
+ board_config_update
+ 
+-# TRANSERV TS-7022: гнёзда сидят на внешнем коммутаторе RTL8367RB-VB
+-# (драйвер rtl8367b, swconfig switch0). Порт 0 - синий WAN, порты 1..4 -
+-# LAN1..LAN4, порт 6 - процессор (RGMII, ext_id 1). Порты 5 и 7 не
+-# разведены.
+-#
+-# ucidef_add_switch собирает из строк port:role две группы: lan (первая)
+-# и wan (вторая). Номера VLAN у групп получаются 1 и 2, а устройства -
+-# eth0.1 и eth0.2. На первой загрузке uci-defaults/06_switch_vlan_ids
+-# переименовывает их в стоковые 9 (LAN) и 8 (WAN) с FID 1 у WAN - ровно
+-# эти номера ждёт внутренний коммутатор 8197F (rtl819x_eth.c), который
+-# пропускает к процессору только метки 8 и 9.
+-#
+-# WAN явно объявлен как dhcp: без этого config_generate оставил бы ему
+-# proto=none, и адрес от провайдера не запрашивался бы сам.
+-#
+-# LAN — 192.168.1.1, стандарт OpenWrt. Стоковый 192.168.0.254 не годится:
+-# на стенде 192.168.0.1 занят вышестоящим устройством (MAC e4:26:86:77:39:8e,
+-# отвечает по HTTP), и WAN получает от него DHCP в той же подсети — LAN
+-# в 192.168.0.0/24 дал бы два адреса на один маршрут.
+-ucidef_add_switch "switch0" \
+-	"1:lan" "2:lan" "3:lan" "4:lan" "0:wan" "6t@eth0"
+-ucidef_set_interface "wan" protocol "dhcp"
+-ucidef_set_interface "lan" protocol "static" ipaddr "192.168.1.1" netmask "255.255.255.0"
++case "$(board_name)" in
++comtrend,jrdu4311)
++	# Step 3.2b: DSA lan1..lan8 bridged into br-lan on 192.168.10.1/24 (not eth0).
++	ucidef_set_interface "lan" device "lan1 lan2 lan3 lan4 lan5 lan6 lan7 lan8" protocol "static" ipaddr "192.168.10.1" netmask "255.255.255.0"
++	;;
++*)
++	# TRANSERV TS-7022: гнёзда сидят на внешнем коммутаторе RTL8367RB-VB
++	# (драйвер rtl8367b, swconfig switch0). Порт 0 - синий WAN, порты 1..4 -
++	# LAN1..LAN4, порт 6 - процессор (RGMII, ext_id 1). Порты 5 и 7 не
++	# разведены.
++	#
++	# ucidef_add_switch собирает из строк port:role две группы: lan (первая)
++	# и wan (вторая). Номера VLAN у групп получаются 1 и 2, а устройства -
++	# eth0.1 и eth0.2. На первой загрузке uci-defaults/06_switch_vlan_ids
++	# переименовывает их в стоковые 9 (LAN) и 8 (WAN) с FID 1 у WAN - ровно
++	# эти номера ждёт внутренний коммутатор 8197F (rtl819x_eth.c), который
++	# пропускает к процессору только метки 8 и 9.
++	#
++	# WAN явно объявлен как dhcp: без этого config_generate оставил бы ему
++	# proto=none, и адрес от провайдера не запрашивался бы сам.
++	#
++	# LAN — 192.168.1.1, стандарт OpenWrt. Стоковый 192.168.0.254 не годится:
++	# на стенде 192.168.0.1 занят вышестоящим устройством (MAC e4:26:86:77:39:8e,
++	# отвечает по HTTP), и WAN получает от него DHCP в той же подсети — LAN
++	# в 192.168.0.0/24 дал бы два адреса на один маршрут.
++	ucidef_add_switch "switch0" \
++		"1:lan" "2:lan" "3:lan" "4:lan" "0:wan" "6t@eth0"
++	ucidef_set_interface "wan" protocol "dhcp"
++	ucidef_set_interface "lan" protocol "static" ipaddr "192.168.1.1" netmask "255.255.255.0"
++	;;
++esac
+ 
+ board_config_flush
+ 
+diff --git a/target/linux/rtl819x/base-files/etc/init.d/rtl819x-hwnat b/target/linux/rtl819x/base-files/etc/init.d/rtl819x-hwnat
+index 5cc9d00..bf23a32 100755
+--- a/target/linux/rtl819x/base-files/etc/init.d/rtl819x-hwnat
++++ b/target/linux/rtl819x/base-files/etc/init.d/rtl819x-hwnat
+@@ -67,8 +67,18 @@ apply() {
+ 	fi
+ }
+ 
+-start_service() { apply; }
+-reload_service() { apply; }
++start_service() {
++	case "$(board_name)" in
++		electra,rx23302|transerv,ts7022) apply ;;
++		*) return 0 ;;
++	esac
++}
++reload_service() {
++	case "$(board_name)" in
++		electra,rx23302|transerv,ts7022) apply ;;
++		*) return 0 ;;
++	esac
++}
+ 
+ service_triggers() {
+ 	procd_add_reload_trigger firewall
+diff --git a/target/linux/rtl819x/base-files/etc/init.d/rtl819x-hwnat-gate b/target/linux/rtl819x/base-files/etc/init.d/rtl819x-hwnat-gate
+index 916b105..5cd8f4e 100755
+--- a/target/linux/rtl819x/base-files/etc/init.d/rtl819x-hwnat-gate
++++ b/target/linux/rtl819x/base-files/etc/init.d/rtl819x-hwnat-gate
+@@ -52,8 +52,17 @@ apply() {
+ 	fi
+ }
+ 
+-start_service() { apply; }
++start_service() {
++	case "$(board_name)" in
++		electra,rx23302|transerv,ts7022) apply ;;
++		*) return 0 ;;
++	esac
++}
+ stop_service() {
++	case "$(board_name)" in
++		electra,rx23302|transerv,ts7022) ;;
++		*) return 0 ;;
++	esac
+ 	[ -w /sys/module/rtl819x/parameters/hwnat ] && \
+ 		echo 0 > /sys/module/rtl819x/parameters/hwnat
+ 	[ -w /proc/rtl819x_router ] && echo 0 > /proc/rtl819x_router
+@@ -67,6 +76,10 @@ stop_service() {
+ # (START=17), гейты поднимутся на старте этого сервиса (START=95).
+ reload_service() {
+ 	local want=0 cur=0
++	case "$(board_name)" in
++		electra,rx23302|transerv,ts7022) ;;
++		*) return 0 ;;
++	esac
+ 	[ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" = "1" ] && \
+ 		is_router && want=1
+ 	[ "$(head -1 /proc/rtl819x_router 2>/dev/null)" = "1" ] && cur=1
+diff --git a/target/linux/rtl819x/base-files/etc/uci-defaults/98-jrdu4311-port-leds b/target/linux/rtl819x/base-files/etc/uci-defaults/98-jrdu4311-port-leds
+new file mode 100755
+index 0000000..bbb37b2
+--- /dev/null
++++ b/target/linux/rtl819x/base-files/etc/uci-defaults/98-jrdu4311-port-leds
+@@ -0,0 +1,29 @@
++#!/bin/sh
++
++. /lib/functions.sh
++
++case "$(board_name)" in
++	comtrend,jrdu4311) ;;
++	*) exit 0 ;;
++esac
++
++# Create system.led_lan1..8 if upgrading from Stage P1 with preserved /etc/config/system.
++changed=0
++for i in 1 2 3 4 5 6 7 8; do
++	cfg="led_lan${i}"
++	if ! uci -q get "system.${cfg}" >/dev/null 2>&1; then
++		uci -q batch <<-EOF
++			set system.${cfg}='led'
++			set system.${cfg}.name='LAN${i}'
++			set system.${cfg}.sysfs='green:lan-${i}'
++			set system.${cfg}.trigger='netdev'
++			set system.${cfg}.mode='link'
++			set system.${cfg}.dev='lan${i}'
++		EOF
++		changed=1
++	fi
++done
++
++[ "$changed" = "1" ] && uci commit system
++
++exit 0
+diff --git a/target/linux/rtl819x/base-files/etc/uci-defaults/99-jrdu4311-lan-defaults b/target/linux/rtl819x/base-files/etc/uci-defaults/99-jrdu4311-lan-defaults
+new file mode 100755
+index 0000000..be0a660
+--- /dev/null
++++ b/target/linux/rtl819x/base-files/etc/uci-defaults/99-jrdu4311-lan-defaults
+@@ -0,0 +1,34 @@
++#!/bin/sh
++
++. /lib/functions.sh
++
++case "$(board_name)" in
++	comtrend,jrdu4311) ;;
++	*) exit 0 ;;
++esac
++
++# Step 3.2c: explicitly name the br-lan bridge device "br_lan" and enable kernel STP.
++config_load network
++rename_br_lan() {
++	local cfg="$1"
++	local name
++
++	config_get name "$cfg" name
++	[ "$name" = "br-lan" ] || return 0
++	uci rename "network.$cfg=br_lan"
++	uci set network.br_lan.stp='1'
++	uci set network.br_lan.forward_delay='4'
++	uci commit network
++}
++config_foreach rename_br_lan device
++
++# No DHCP/RA server on lan (owner hosts use static 192.168.10.x/24).
++uci -q batch <<-'EOF'
++	set dhcp.lan.ignore='1'
++	set dhcp.lan.dhcpv4='disabled'
++	set dhcp.lan.dhcpv6='disabled'
++	set dhcp.lan.ra='disabled'
++	commit dhcp
++EOF
++
++exit 0
+diff --git a/target/linux/rtl819x/base-files/lib/upgrade/platform.sh b/target/linux/rtl819x/base-files/lib/upgrade/platform.sh
+index d76f31d..52084df 100644
+--- a/target/linux/rtl819x/base-files/lib/upgrade/platform.sh
++++ b/target/linux/rtl819x/base-files/lib/upgrade/platform.sh
+@@ -38,6 +38,181 @@
+ # layout at all: 0x600000..0x1000000 belongs to rootfs_data.
+ 
+ REQUIRE_IMAGE_METADATA=1
++RAMFS_COPY_BIN="/usr/bin/sha256sum /usr/bin/head /usr/bin/rtl819x-sum16"
++
++jrdu4311_sum16_ok() {
++	local src="$1"
++	local len="$2"
++
++	[ "$len" -ge 2 ] && [ $((len % 2)) -eq 0 ] || return 1
++	head -c "$len" "$src" | /usr/bin/rtl819x-sum16 "$len"
++}
++
++jrdu4311_check_stub() {
++	local stubmtd magic len_hex len_field check_len
++
++	stubmtd="$(find_mtd_index stock-rootfs2-stub)"
++	[ -n "$stubmtd" ] || { v "Missing stock-rootfs2-stub partition."; return 1; }
++
++	magic=$(dd if="/dev/mtd${stubmtd}ro" bs=4 count=1 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"')
++	case "$magic" in
++	68737173|73717368) ;;
++	*)
++		v "Invalid stock-rootfs2-stub magic ($magic); refusing upgrade."
++		return 1
++		;;
++	esac
++
++	len_hex=$(dd if="/dev/mtd${stubmtd}ro" bs=1 skip=8 count=4 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"')
++	len_field=$((0x$len_hex))
++	check_len=$((len_field + 642))
++	[ "$check_len" -gt 642 ] && [ "$check_len" -le 10485760 ] && [ $((check_len % 2)) -eq 0 ] || {
++		v "Invalid stock-rootfs2-stub signed length ($check_len)."
++		return 1
++	}
++
++	jrdu4311_sum16_ok "/dev/mtd${stubmtd}ro" "$check_len" || {
++		v "stock-rootfs2-stub sum16 check failed; refusing upgrade."
++		return 1
++	}
++}
++
++jrdu4311_check_kernel_cr6c() {
++	local kfile="$1"
++	local ksize magic burn body_hex body_len
++
++	ksize=$(wc -c < "$kfile")
++	[ "$ksize" -gt 18 ] && [ "$ksize" -le 6291456 ] || {
++		v "cr6c kernel size $ksize out of range (max 6 MiB)."
++		return 1
++	}
++
++	magic=$(dd if="$kfile" bs=4 count=1 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"')
++	[ "$magic" = "63723663" ] || { v "Kernel header magic $magic != cr6c."; return 1; }
++
++	burn=$(dd if="$kfile" bs=1 skip=8 count=4 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"')
++	[ "$burn" = "00900000" ] || { v "Kernel burnAddr $burn != 00900000."; return 1; }
++
++	body_hex=$(dd if="$kfile" bs=1 skip=12 count=4 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"')
++	body_len=$((0x$body_hex))
++	[ $((16 + body_len)) -eq "$ksize" ] || {
++		v "cr6c declared length ($body_len) mismatch file size ($ksize)."
++		return 1
++	}
++
++	dd if="$kfile" bs=16 skip=1 2>/dev/null | /usr/bin/rtl819x-sum16 "$body_len" || {
++		v "cr6c sum16 check failed."
++		return 1
++	}
++}
++
++jrdu4311_check_image() {
++	local img="$1"
++	local cmd board_dir kmtd bad
++
++	. /lib/upgrade/nand.sh
++	nand_do_platform_check "comtrend,jrdu4311" "$img" || return 1
++
++	kmtd="$(find_mtd_index kernel)"
++	[ -n "$kmtd" ] || { v "Missing mtd 'kernel' partition."; return 1; }
++	bad="$(cat "/sys/class/mtd/mtd${kmtd}/bad_blocks" 2>/dev/null)"
++	[ "$bad" = "0" ] || { v "Refusing upgrade: mtd${kmtd} (kernel) has $bad bad blocks."; return 1; }
++
++	jrdu4311_check_stub || return 1
++
++	cmd="$(identify_if_gzip "$img")cat"
++	board_dir="$($cmd < "$img" | tar tf - | grep -m 1 '^sysupgrade-.*/$')"
++	board_dir="${board_dir%/}"
++	[ -n "$board_dir" ] || { v "Missing sysupgrade directory in tar."; return 1; }
++
++	$cmd < "$img" | tar xOf - "$board_dir/kernel" > /tmp/jrdu4311_chk.cr6c 2>/dev/null || {
++		rm -f /tmp/jrdu4311_chk.cr6c
++		v "Missing kernel in sysupgrade tar."
++		return 1
++	}
++	jrdu4311_check_kernel_cr6c /tmp/jrdu4311_chk.cr6c
++	local ret=$?
++	rm -f /tmp/jrdu4311_chk.cr6c
++	return $ret
++}
++
++jrdu4311_do_upgrade() {
++	local img="$1"
++	local cmd board_dir kmtd bad kflags rootfs_length rootfs_type kernel_length
++	local ubidev root_ubivol ubiblk exp_rsha got_rsha exp_ksha got_ksha
++
++	. /lib/upgrade/nand.sh
++
++	kmtd="$(find_mtd_index kernel)"
++	[ -n "$kmtd" ] || nand_do_upgrade_failed
++	bad="$(cat "/sys/class/mtd/mtd${kmtd}/bad_blocks" 2>/dev/null)"
++	[ "$bad" = "0" ] || { v "Abort: kernel mtd${kmtd} has $bad bad blocks."; nand_do_upgrade_failed; }
++
++	kflags="$(cat "/sys/class/mtd/mtd${kmtd}/flags" 2>/dev/null)"
++	[ $((kflags & 0x400)) -ne 0 ] || {
++		v "Abort: kernel mtd${kmtd} is read-only (flags=$kflags)."
++		nand_do_upgrade_failed
++	}
++
++	jrdu4311_check_stub || nand_do_upgrade_failed
++
++	cmd="$(identify_if_gzip "$img")cat"
++	board_dir="$($cmd < "$img" | tar tf - | grep -m 1 '^sysupgrade-.*/$')"
++	board_dir="${board_dir%/}"
++	kernel_length=$( ($cmd < "$img" | tar xOf - "$board_dir/kernel" | wc -c) 2>/dev/null)
++	rootfs_length=$( ($cmd < "$img" | tar xOf - "$board_dir/root" | wc -c) 2>/dev/null)
++	[ -n "$kernel_length" ] && [ "$kernel_length" -gt 0 ] && [ "$kernel_length" -le 6291456 ] || nand_do_upgrade_failed
++	[ -n "$rootfs_length" ] && [ "$rootfs_length" -gt 0 ] || nand_do_upgrade_failed
++	rootfs_type="$(identify_tar "$img" "$cmd" "$board_dir/root")"
++
++	v "Writing rootfs to UBI first..."
++	nand_upgrade_prepare_ubi "$rootfs_length" "$rootfs_type" "" "" || nand_do_upgrade_failed
++	ubidev="$(nand_find_ubi "${CI_ROOT_UBIPART:-$CI_UBIPART}")"
++	root_ubivol="$(nand_find_volume "$ubidev" "$CI_ROOTPART")"
++	[ -n "$root_ubivol" ] || nand_do_upgrade_failed
++
++	exp_rsha=$($cmd < "$img" | tar xOf - "$board_dir/root" | sha256sum | awk '{print $1}')
++	$cmd < "$img" | tar xOf - "$board_dir/root" | \
++		ubiupdatevol "/dev/$root_ubivol" -s "$rootfs_length" - || nand_do_upgrade_failed
++
++	got_rsha=$(head -c "$rootfs_length" "/dev/$root_ubivol" | sha256sum | awk '{print $1}')
++	[ "$got_rsha" = "$exp_rsha" ] || {
++		v "Abort: rootfs read-back SHA-256 mismatch ($got_rsha != $exp_rsha); kernel untouched."
++		nand_do_upgrade_failed
++	}
++
++	v "Writing cr6c kernel last to mtd${kmtd}..."
++	exp_ksha=$($cmd < "$img" | tar xOf - "$board_dir/kernel" | sha256sum | awk '{print $1}')
++	flash_erase "/dev/mtd${kmtd}" 0 0 || nand_do_upgrade_failed
++	$cmd < "$img" | tar xOf - "$board_dir/kernel" | \
++		nandwrite -p "/dev/mtd${kmtd}" - || nand_do_upgrade_failed
++	sync
++	got_ksha=$(head -c "$kernel_length" "/dev/mtd${kmtd}ro" | sha256sum | awk '{print $1}')
++	if [ "$got_ksha" != "$exp_ksha" ]; then
++		v "WARN: kernel read-back SHA-256 mismatch ($got_ksha != $exp_ksha); retrying erase+write once..."
++		flash_erase "/dev/mtd${kmtd}" 0 0 || :
++		$cmd < "$img" | tar xOf - "$board_dir/kernel" | \
++			nandwrite -p "/dev/mtd${kmtd}" - || :
++		sync
++		got_ksha=$(head -c "$kernel_length" "/dev/mtd${kmtd}ro" | sha256sum | awk '{print $1}')
++	fi
++	if [ "$got_ksha" != "$exp_ksha" ]; then
++		{
++			echo "CRITICAL: kernel mtd${kmtd} read-back SHA-256 mismatch after retry ($got_ksha != $exp_ksha)!"
++			echo "Refusing reboot to avoid booting corrupt flash."
++			echo "Recovery: power-cycle holding ESC, then in <RealTek> run:"
++			echo "  AUTOBURN 0 / LOADADDR 82000000 / TFTP installer.bin / J 82000000"
++			echo "Or boot stock Bank 0 with: NANDR 800010 a0a00000 1a900a (+ EW x3) + J 80a00000"
++		} > /dev/console 2>/dev/null || :
++		v "CRITICAL: kernel mtd${kmtd} read-back SHA-256 mismatch after retry; halting without reboot."
++		sync
++		while :; do
++			/bin/ash </dev/console >/dev/console 2>&1 || sleep 60
++		done
++	fi
++
++	nand_do_upgrade_success
++}
+ 
+ # Переменные платы: KERNEL_SIZE, ROOTFS_SIZE, MAGIC (первые 4 байта образа),
+ # SIG (та же сигнатура текстом) и MODEL (имя профиля для сообщений).
+@@ -74,6 +249,13 @@ platform_check_image() {
+ 
+ 	[ "$#" -gt 1 ] && return 1
+ 
++	case "$(board_name)" in
++	comtrend,jrdu4311)
++		jrdu4311_check_image "$img"
++		return $?
++		;;
++	esac
++
+ 	platform_vars || {
+ 		v "Unsupported board: $(board_name)."
+ 		return 1
+@@ -117,6 +299,13 @@ platform_do_upgrade() {
+ 	local img="$1"
+ 	local kblocks
+ 
++	case "$(board_name)" in
++	comtrend,jrdu4311)
++		jrdu4311_do_upgrade "$img"
++		return $?
++		;;
++	esac
++
+ 	platform_vars || exit 1
+ 	kblocks=$((KERNEL_SIZE / 4096))
+ 
+@@ -150,6 +339,11 @@ platform_do_upgrade() {
+ # Сохранённые настройки кладём в чистый rootfs_data файлом sysupgrade.tgz;
+ # mount_root перенесёт его в overlay, а preinit распакует при загрузке.
+ platform_copy_config() {
++	case "$(board_name)" in
++	comtrend,jrdu4311)
++		return 0
++		;;
++	esac
+ 	v "Saving config to rootfs_data..."
+ 	mtd jffs2write "$UPGRADE_BACKUP" rootfs_data
+ }
+diff --git a/target/linux/rtl819x/image/Makefile b/target/linux/rtl819x/image/Makefile
+index 181d397..0a178d1 100644
+--- a/target/linux/rtl819x/image/Makefile
++++ b/target/linux/rtl819x/image/Makefile
+@@ -15,7 +15,7 @@ include $(TOPDIR)/rules.mk
+ include $(INCLUDE_DIR)/image.mk
+ 
+ DEVICE_VARS += CVIMG_KERNEL_BURN_ADDR CVIMG_LOADER_START_ADDR
+-DEVICE_VARS += CVIMG_CUSTOM_SIGNATURE CVIMG_ROOTFS_BURN_ADDR
++DEVICE_VARS += CVIMG_CUSTOM_SIGNATURE CVIMG_ROOTFS_BURN_ADDR LZMA_TEXT_START
+ 
+ # Адрес, по которому живёт сам loader.
+ #
+@@ -35,7 +35,7 @@ define Build/loader-common
+ 		TARGET_DIR="$(dir $@)" LOADER_NAME="$(notdir $@)" \
+ 		BOARD="$(DEVICE_NAME)" \
+ 		SUBTARGET="$(SUBTARGET)" \
+-		LZMA_TEXT_START=$(if $(findstring initramfs,$(notdir $@)),$(LZMA_TEXT_START_INITRAMFS),$(LZMA_TEXT_START_MAIN)) \
++		LZMA_TEXT_START=$(if $(LZMA_TEXT_START),$(LZMA_TEXT_START),$(if $(findstring initramfs,$(notdir $@)),$(LZMA_TEXT_START_INITRAMFS),$(LZMA_TEXT_START_MAIN))) \
+ 		LOADADDR=0x80000000 \
+ 		$(1) compile loader.bin
+ 	mv "$@.bin" "$@"
+@@ -46,6 +46,10 @@ define Build/loader-cmdline-compile
+ 	$(call Build/loader-common,LOADER_DATA="$@" KERNEL_CMDLINE="$(CMDLINE)")
+ endef
+ 
++define Build/append-dtb-installer
++	cat $(KDIR)/image-$(lastword $(DEVICE_DTS)).dtb >> $@
++endef
++
+ define Build/cvimg
+ 	$(STAGING_DIR_HOST)/bin/cvimg \
+ 		-i $@ \
+diff --git a/target/linux/rtl819x/image/rtl8197f.mk b/target/linux/rtl819x/image/rtl8197f.mk
+index 1d83eb6..09059f6 100644
+--- a/target/linux/rtl819x/image/rtl8197f.mk
++++ b/target/linux/rtl819x/image/rtl8197f.mk
+@@ -43,3 +43,32 @@ define Device/transerv_ts7022
+   IMAGE/tftp-factory.bin := ts7022-tftp
+ endef
+ TARGET_DEVICES += transerv_ts7022
++
++# Comtrend / Jio JRDU4311 — RTL8197FH, 64 MiB DDR2, 128 MiB SPI-NAND, RTL8370MB.
++# Stage S3b: Kernel-only cr6c for Bank 2 ("kernel" 6 MiB, boot2 load 0x82000000) +
++# SquashFS/UBIFS rootfs in "ubi" (16 MiB) + S3a-class initramfs installer image.
++define Device/comtrend_jrdu4311
++  SOC := rtl8197f
++  DEVICE_VENDOR := Comtrend
++  DEVICE_MODEL := JRDU4311
++  DEVICE_DTS := rtl8197f_comtrend_jrdu4311 rtl8197f_comtrend_jrdu4311_installer
++  DEVICE_PACKAGES := -kmod-rtl8192cd -rtlmib -mtd rtl819x-sum16
++  LZMA_TEXT_START := 0x82000000
++  CVIMG_KERNEL_BURN_ADDR := 0x00900000
++  CVIMG_LOADER_START_ADDR := 0x82000000
++  CVIMG_CUSTOM_SIGNATURE := cr6c
++  BLOCKSIZE := 128k
++  PAGESIZE := 2048
++  SUBPAGESIZE := 2048
++  VID_HDR_OFFSET := 2048
++  FILESYSTEMS := squashfs
++  KERNEL_SIZE := 6144k
++  KERNEL := kernel-bin | append-dtb | lzma | loader-cmdline-compile | cvimg-custom
++  KERNEL_INITRAMFS := kernel-bin | append-dtb-installer | lzma | loader-cmdline-compile
++  IMAGES := factory.ubi rootfs.squashfs sysupgrade.bin kernel.cr6c
++  IMAGE/factory.ubi := append-ubi
++  IMAGE/rootfs.squashfs := append-rootfs
++  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
++  IMAGE/kernel.cr6c := append-kernel
++endef
++TARGET_DEVICES += comtrend_jrdu4311

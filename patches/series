@@ -1,0 +1,6 @@
+01-rtl819x-board-dts-and-pinmux.patch
+02-rtl819x-lzma-loader-and-spi-nand.patch
+03-rtl819x-eth-dsa-and-port-leds.patch
+04-rtl819x-image-sysupgrade-and-ubi.patch
+05-rtl819x-add-jrdu-poe-ro.patch
+06-rtl819x-add-luci-app-jrdu-poe.patch

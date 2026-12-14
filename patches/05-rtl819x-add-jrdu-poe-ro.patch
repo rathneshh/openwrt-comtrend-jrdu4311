@@ -1,0 +1,845 @@
+Subject: [PATCH 5/6] rtl819x: add jrdu-poe-ro read-only PoE MCU telemetry utility
+---
+diff --git a/package/utils/jrdu-poe-ro/Makefile b/package/utils/jrdu-poe-ro/Makefile
+new file mode 100644
+index 0000000..af6cf88
+--- /dev/null
++++ b/package/utils/jrdu-poe-ro/Makefile
+@@ -0,0 +1,40 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++include $(TOPDIR)/rules.mk
++
++PKG_NAME:=jrdu-poe-ro
++PKG_RELEASE:=1
++PKG_LICENSE:=GPL-2.0-only
++
++include $(INCLUDE_DIR)/package.mk
++
++define Package/jrdu-poe-ro
++  SECTION:=utils
++  CATEGORY:=Utilities
++  TITLE:=Read-only TI MSP430 PoE MCU telemetry reader for Comtrend JRDU4311
++  DEPENDS:=@TARGET_rtl819x
++endef
++
++define Package/jrdu-poe-ro/description
++  On-demand read-only telemetry tool for the Comtrend JRDU4311 MSP430 PoE MCU
++  at I2C 0x48 via mainline i2c-gpio. Resolves the adapter dynamically by sysfs
++  name, enforces a strict v1 read-only whitelist, verifies partnum 0xBB82 before
++  any other read, and issues STOP -> 50 ms -> START framing.
++endef
++
++define Build/Prepare
++	mkdir -p $(PKG_BUILD_DIR)
++	$(CP) ./src/* $(PKG_BUILD_DIR)/
++endef
++
++define Build/Compile
++	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -Wall -Wextra -Werror \
++		-o $(PKG_BUILD_DIR)/jrdu-poe-ro $(PKG_BUILD_DIR)/jrdu-poe-ro.c
++endef
++
++define Package/jrdu-poe-ro/install
++	$(INSTALL_DIR) $(1)/usr/bin
++	$(INSTALL_BIN) $(PKG_BUILD_DIR)/jrdu-poe-ro $(1)/usr/bin/
++endef
++
++$(eval $(call BuildPackage,jrdu-poe-ro))
+diff --git a/package/utils/jrdu-poe-ro/src/jrdu-poe-ro.c b/package/utils/jrdu-poe-ro/src/jrdu-poe-ro.c
+new file mode 100644
+index 0000000..ae42bea
+--- /dev/null
++++ b/package/utils/jrdu-poe-ro/src/jrdu-poe-ro.c
+@@ -0,0 +1,791 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * On-demand read-only telemetry reader for Comtrend JRDU4311 MSP430 PoE MCU
++ * at 7-bit I2C address 0x48.
++ *
++ * Wire protocol (derived from stock vmlinux.raw i2c_cmd @ 0x801ee4d4):
++ *   1. Single-msg I2C_RDWR write of 1 command byte to 0x48 -> STOP
++ *   2. Wait 50 ms (nanosleep 50000 us)
++ *   3. Single-msg I2C_RDWR read of 2 bytes from 0x48 -> STOP
++ *
++ * Safety invariants:
++ *   - Serializes concurrent callers with flock(/var/lock/jrdu-poe-ro.lock)
++ *     before the first I2C transfer, with bounded 5 s wait (exit 75 on busy).
++ *   - Resolves /dev/i2c-N dynamically from /sys/class/i2c-dev/i2c-N/name == "i2c-poe".
++ *   - Enforces a closed v1 read-only command whitelist (no 0x80..0x8F, no BSL,
++ *     no 0xA9/0xB9/0xBA/0xBC/0xBD, no raw hex, no address argument, no bus scan).
++ *   - Always reads partnum (0xB2) first and aborts immediately if decoded != 0xBB82.
++ */
++
++#ifndef _POSIX_C_SOURCE
++#define _POSIX_C_SOURCE 200809L
++#endif
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <linux/i2c-dev.h>
++#include <linux/i2c.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/file.h>
++#include <sys/ioctl.h>
++#include <time.h>
++#include <unistd.h>
++
++#define POE_MCU_ADDR         0x48U
++#define POE_ADAPTER_NAME     "i2c-poe"
++#define POE_LOCK_PATH        "/var/lock/jrdu-poe-ro.lock"
++#define POE_EXPECTED_PARTNUM 0xBB82U
++#define POE_INTER_MSG_US     50000U
++#define POE_NACK_RETRY_US    100000U
++#define POE_MAX_ATTEMPTS     4
++#define POE_LOCK_RETRY_US    50000U
++#define POE_LOCK_TIMEOUT_MS  5000U
++#define POE_JSON_SCHEMA_VER  1
++
++enum poe_fmt {
++	POE_FMT_U16LE = 0,
++	POE_FMT_HEX16LE,
++	POE_FMT_HEX16LE_DEC,
++	POE_FMT_VER,
++	POE_FMT_TEMP,
++	POE_FMT_B0_HEX,
++	POE_FMT_PORT_B0,
++	POE_FMT_B0_DEC,
++};
++
++struct poe_cmd_desc {
++	uint8_t op;
++	const char *group;
++	const char *label;
++	enum poe_fmt fmt;
++	const char *unit;
++	int8_t socket_num; /* 1..7 ([VERIFIED] P6=Socket 7, P0..P5 [INFERRED]), -1 otherwise */
++	uint8_t in_status;
++};
++
++static const struct poe_cmd_desc poe_whitelist[] = {
++	{ 0xB2, "partnum",   "MCU_PartNum",          POE_FMT_HEX16LE,     "",   -1, 1 },
++	{ 0xB0, "ver",       "MCU_fw_ver",           POE_FMT_VER,         "",   -1, 1 },
++	{ 0xB3, "mfg",       "MCU_Manufacture",      POE_FMT_HEX16LE,     "",   -1, 1 },
++	{ 0xAC, "temp",      "Celsius",              POE_FMT_TEMP,        "C",  -1, 1 },
++	{ 0xAF, "pg",        "PowerGood",            POE_FMT_B0_HEX,      "",   -1, 1 },
++	{ 0xB1, "supply",    "CurSupplyPort",        POE_FMT_PORT_B0,     "",   -1, 1 },
++	{ 0xB7, "supply",    "SupplyChangeInterval", POE_FMT_B0_DEC,      "s",  -1, 1 },
++	{ 0xA7, "mv",        "P0_mV",                POE_FMT_U16LE,       "mV",  1, 1 },
++	{ 0xA6, "mv",        "P1_mV",                POE_FMT_U16LE,       "mV",  2, 1 },
++	{ 0xA5, "mv",        "P2_mV",                POE_FMT_U16LE,       "mV",  3, 1 },
++	{ 0xA4, "mv",        "P3_mV",                POE_FMT_U16LE,       "mV",  4, 1 },
++	{ 0xA3, "mv",        "P4_mV",                POE_FMT_U16LE,       "mV",  5, 1 },
++	{ 0xA2, "mv",        "P5_mV",                POE_FMT_U16LE,       "mV",  6, 1 },
++	{ 0xA1, "mv",        "P6_mV",                POE_FMT_U16LE,       "mV",  7, 1 },
++	{ 0xA0, "mv",        "SYS_mV",               POE_FMT_U16LE,       "mV", -1, 1 },
++	{ 0xBB, "pfcount",   "PowerFailureCount",    POE_FMT_HEX16LE_DEC, "",   -1, 1 },
++	{ 0xC0, "durations", "P0_SupplyDuration",    POE_FMT_U16LE,       "",    1, 0 },
++	{ 0xC1, "durations", "P1_SupplyDuration",    POE_FMT_U16LE,       "",    2, 0 },
++	{ 0xC2, "durations", "P2_SupplyDuration",    POE_FMT_U16LE,       "",    3, 0 },
++	{ 0xC3, "durations", "P3_SupplyDuration",    POE_FMT_U16LE,       "",    4, 0 },
++	{ 0xC4, "durations", "P4_SupplyDuration",    POE_FMT_U16LE,       "",    5, 0 },
++	{ 0xC5, "durations", "P5_SupplyDuration",    POE_FMT_U16LE,       "",    6, 0 },
++	{ 0xC6, "durations", "P6_SupplyDuration",    POE_FMT_U16LE,       "",    7, 0 },
++	{ 0xD0, "durations", "P0_PwrGoodDuration",   POE_FMT_U16LE,       "",    1, 0 },
++	{ 0xD1, "durations", "P1_PwrGoodDuration",   POE_FMT_U16LE,       "",    2, 0 },
++	{ 0xD2, "durations", "P2_PwrGoodDuration",   POE_FMT_U16LE,       "",    3, 0 },
++	{ 0xD3, "durations", "P3_PwrGoodDuration",   POE_FMT_U16LE,       "",    4, 0 },
++	{ 0xD4, "durations", "P4_PwrGoodDuration",   POE_FMT_U16LE,       "",    5, 0 },
++	{ 0xD5, "durations", "P5_PwrGoodDuration",   POE_FMT_U16LE,       "",    6, 0 },
++	{ 0xD6, "durations", "P6_PwrGoodDuration",   POE_FMT_U16LE,       "",    7, 0 },
++};
++
++#define POE_WHITELIST_LEN (sizeof(poe_whitelist) / sizeof(poe_whitelist[0]))
++
++static void poe_set_err(char *errbuf, size_t errbuf_sz, const char *fmt, ...)
++{
++	va_list ap;
++
++	if (!errbuf || errbuf_sz == 0)
++		return;
++
++	va_start(ap, fmt);
++	vsnprintf(errbuf, errbuf_sz, fmt, ap);
++	va_end(ap);
++}
++
++static const struct poe_cmd_desc *poe_find_desc_by_op(uint8_t op)
++{
++	size_t i;
++
++	for (i = 0; i < POE_WHITELIST_LEN; i++) {
++		if (poe_whitelist[i].op == op)
++			return &poe_whitelist[i];
++	}
++	return NULL;
++}
++
++static int poe_is_valid_group(const char *arg)
++{
++	size_t i;
++
++	if (!arg || arg[0] == '\0')
++		return 0;
++	if (strcmp(arg, "all") == 0 || strcmp(arg, "status") == 0)
++		return 1;
++	for (i = 0; i < POE_WHITELIST_LEN; i++) {
++		if (strcmp(poe_whitelist[i].group, arg) == 0)
++			return 1;
++	}
++	return 0;
++}
++
++static uint16_t poe_u16_le(const uint8_t wire[2])
++{
++	return (uint16_t)wire[0] | ((uint16_t)wire[1] << 8);
++}
++
++static void poe_decode_temp_parts(const uint8_t wire[2], int *neg_out,
++				  unsigned int *int_c_out, unsigned int *frac_1e4_out)
++{
++	/* ct_i2c_get (0x801efb5c): wire[1] < 0x81 is +C, >= 0x81 is -(wire[1]-0x80);
++	 * wire[0] is numerator of 1/256 C. */
++	int neg = (wire[1] >= 0x81U);
++	unsigned int int_c = neg ? (unsigned int)(wire[1] - 0x80U) : (unsigned int)wire[1];
++	unsigned int frac_1e4 = ((unsigned int)wire[0] * 10000U + 128U) / 256U;
++
++	if (frac_1e4 >= 10000U) {
++		int_c += 1U;
++		frac_1e4 -= 10000U;
++	}
++	if (neg && int_c == 0U && frac_1e4 == 0U)
++		neg = 0;
++
++	*neg_out = neg;
++	*int_c_out = int_c;
++	*frac_1e4_out = frac_1e4;
++}
++
++static int poe_format_value(const struct poe_cmd_desc *d, const uint8_t wire[2],
++			    char *out, size_t out_sz)
++{
++	uint16_t u16 = poe_u16_le(wire);
++
++	if (!d || !out || out_sz == 0)
++		return -EINVAL;
++
++	switch (d->fmt) {
++	case POE_FMT_U16LE:
++		if (d->unit[0] != '\0')
++			snprintf(out, out_sz, "%u %s", (unsigned int)u16, d->unit);
++		else
++			snprintf(out, out_sz, "%u", (unsigned int)u16);
++		break;
++	case POE_FMT_HEX16LE:
++		snprintf(out, out_sz, "0x%04X", (unsigned int)u16);
++		break;
++	case POE_FMT_HEX16LE_DEC:
++		snprintf(out, out_sz, "0x%04X (%u)", (unsigned int)u16, (unsigned int)u16);
++		break;
++	case POE_FMT_VER:
++		snprintf(out, out_sz, "%u.%u", (unsigned int)wire[0], (unsigned int)wire[1]);
++		break;
++	case POE_FMT_TEMP: {
++		int neg;
++		unsigned int int_c;
++		unsigned int frac_1e4;
++
++		poe_decode_temp_parts(wire, &neg, &int_c, &frac_1e4);
++		snprintf(out, out_sz, "%s%u.%04u C (stock %s%u.%u)",
++			 neg ? "-" : "", int_c, frac_1e4,
++			 (wire[1] >= 0x81U) ? "-" : "",
++			 (wire[1] >= 0x81U) ? (unsigned int)(wire[1] - 0x80U) : (unsigned int)wire[1],
++			 (unsigned int)wire[0] << 8);
++		break;
++	}
++	case POE_FMT_B0_HEX:
++		snprintf(out, out_sz, "0x%02X", (unsigned int)wire[0]);
++		break;
++	case POE_FMT_PORT_B0:
++		if (wire[0] < 7U)
++			snprintf(out, out_sz, "0x%02X (Socket %u [INFERRED])",
++				 (unsigned int)wire[0], (unsigned int)wire[0] + 1U);
++		else
++			snprintf(out, out_sz, "0x%02X (none/other)", (unsigned int)wire[0]);
++		break;
++	case POE_FMT_B0_DEC:
++		snprintf(out, out_sz, "%u %s", (unsigned int)wire[0], d->unit);
++		break;
++	default:
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static int poe_is_valid_i2c_devname(const char *name)
++{
++	const char *p;
++
++	if (strncmp(name, "i2c-", 4) != 0 || name[4] == '\0')
++		return 0;
++	for (p = name + 4; *p != '\0'; p++) {
++		if (*p < '0' || *p > '9')
++			return 0;
++	}
++	return 1;
++}
++
++static int poe_find_adapter_dev_err(const char *sysfs_dir, const char *dev_dir,
++				    char *dev_path, size_t dev_path_sz,
++				    char *errbuf, size_t errbuf_sz)
++{
++	DIR *dir;
++	struct dirent *de;
++
++	dir = opendir(sysfs_dir);
++	if (!dir) {
++		poe_set_err(errbuf, errbuf_sz, "cannot open %s: %s",
++			    sysfs_dir, strerror(errno));
++		return -1;
++	}
++
++	while ((de = readdir(dir)) != NULL) {
++		char name_path[512];
++		char buf[128];
++		FILE *f;
++		size_t len;
++
++		if (!poe_is_valid_i2c_devname(de->d_name))
++			continue;
++
++		snprintf(name_path, sizeof(name_path), "%s/%s/name",
++			 sysfs_dir, de->d_name);
++		f = fopen(name_path, "r");
++		if (!f)
++			continue;
++
++		if (!fgets(buf, sizeof(buf), f)) {
++			fclose(f);
++			continue;
++		}
++		fclose(f);
++
++		len = strlen(buf);
++		while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
++				   buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
++			buf[--len] = '\0';
++		}
++
++		if (strcmp(buf, POE_ADAPTER_NAME) == 0) {
++			int n = snprintf(dev_path, dev_path_sz, "%s/%s",
++					 dev_dir, de->d_name);
++			closedir(dir);
++			if (n < 0 || (size_t)n >= dev_path_sz) {
++				poe_set_err(errbuf, errbuf_sz, "device path too long");
++				return -1;
++			}
++			return 0;
++		}
++	}
++
++	closedir(dir);
++	poe_set_err(errbuf, errbuf_sz, "I2C adapter '%s' not found under %s",
++		    POE_ADAPTER_NAME, sysfs_dir);
++	return -1;
++}
++
++static void poe_sleep_us(unsigned int usec)
++{
++	struct timespec req = {
++		.tv_sec = usec / 1000000U,
++		.tv_nsec = (long)(usec % 1000000U) * 1000L,
++	};
++
++	while (nanosleep(&req, &req) < 0 && errno == EINTR)
++		;
++}
++
++static uint64_t poe_now_ms(void)
++{
++	struct timespec ts;
++
++	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
++		return 0;
++	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
++}
++
++static int poe_acquire_lock(const char *lock_path, unsigned int timeout_ms,
++			    unsigned int retry_us, char *errbuf, size_t errbuf_sz,
++			    int *is_busy_out)
++{
++	int fd;
++	uint64_t start_ms;
++
++	*is_busy_out = 0;
++
++	fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
++	if (fd < 0) {
++		poe_set_err(errbuf, errbuf_sz, "cannot open lock %s: %s",
++			    lock_path, strerror(errno));
++		return -1;
++	}
++
++	start_ms = poe_now_ms();
++	for (;;) {
++		uint64_t elapsed;
++
++		if (flock(fd, LOCK_EX | LOCK_NB) == 0)
++			return fd;
++
++		if (errno == EINTR)
++			continue;
++
++		if (errno != EWOULDBLOCK && errno != EAGAIN) {
++			poe_set_err(errbuf, errbuf_sz, "flock %s failed: %s",
++				    lock_path, strerror(errno));
++			close(fd);
++			return -1;
++		}
++
++		elapsed = poe_now_ms() - start_ms;
++		if (elapsed >= (uint64_t)timeout_ms) {
++			*is_busy_out = 1;
++			poe_set_err(errbuf, errbuf_sz,
++				    "PoE I2C bus lock busy after %u ms", timeout_ms);
++			close(fd);
++			return -1;
++		}
++
++		poe_sleep_us(retry_us);
++	}
++}
++
++static void poe_json_print_escaped(FILE *out, const char *s)
++{
++	const unsigned char *p = (const unsigned char *)s;
++
++	fputc('"', out);
++	while (*p != '\0') {
++		unsigned char c = *p++;
++
++		if (c == '"' || c == '\\') {
++			fputc('\\', out);
++			fputc((int)c, out);
++		} else if (c == '\n') {
++			fputs("\\n", out);
++		} else if (c == '\r') {
++			fputs("\\r", out);
++		} else if (c == '\t') {
++			fputs("\\t", out);
++		} else if (c < 0x20U) {
++			fprintf(out, "\\u%04x", (unsigned int)c);
++		} else {
++			fputc((int)c, out);
++		}
++	}
++	fputc('"', out);
++}
++
++static void poe_emit_json_error(FILE *out, const char *err_tag, int code, const char *msg)
++{
++	fprintf(out, "{\"schema\":%d,\"ok\":false,\"error\":", POE_JSON_SCHEMA_VER);
++	poe_json_print_escaped(out, err_tag);
++	fputs(",\"message\":", out);
++	poe_json_print_escaped(out, msg);
++	fprintf(out, ",\"code\":%d}\n", code);
++}
++
++struct poe_snapshot {
++	uint8_t wire[POE_WHITELIST_LEN][2];
++	uint8_t valid[POE_WHITELIST_LEN];
++};
++
++static int poe_op_to_index(uint8_t op)
++{
++	size_t i;
++
++	for (i = 0; i < POE_WHITELIST_LEN; i++) {
++		if (poe_whitelist[i].op == op)
++			return (int)i;
++	}
++	return -1;
++}
++
++static void poe_emit_json_success(FILE *out, const char *mode, const struct poe_snapshot *snap)
++{
++	const uint8_t *w_part = snap->wire[poe_op_to_index(0xB2)];
++	const uint8_t *w_ver  = snap->wire[poe_op_to_index(0xB0)];
++	const uint8_t *w_mfg  = snap->wire[poe_op_to_index(0xB3)];
++	const uint8_t *w_temp = snap->wire[poe_op_to_index(0xAC)];
++	const uint8_t *w_pg   = snap->wire[poe_op_to_index(0xAF)];
++	const uint8_t *w_port = snap->wire[poe_op_to_index(0xB1)];
++	const uint8_t *w_intv = snap->wire[poe_op_to_index(0xB7)];
++	const uint8_t *w_sys  = snap->wire[poe_op_to_index(0xA0)];
++	const uint8_t *w_pfc  = snap->wire[poe_op_to_index(0xBB)];
++	int neg;
++	unsigned int int_c, frac_1e4;
++	int with_durations = (strcmp(mode, "all") == 0);
++	int sock;
++
++	poe_decode_temp_parts(w_temp, &neg, &int_c, &frac_1e4);
++
++	fprintf(out, "{\"schema\":%d,\"ok\":true,\"mode\":\"%s\",\"mcu\":{",
++		POE_JSON_SCHEMA_VER, mode);
++	fprintf(out, "\"partnum\":\"0x%04X\",", (unsigned int)poe_u16_le(w_part));
++	fprintf(out, "\"fw\":\"%u.%u\",", (unsigned int)w_ver[0], (unsigned int)w_ver[1]);
++	fprintf(out, "\"manufacturer\":\"0x%04X\",", (unsigned int)poe_u16_le(w_mfg));
++	fprintf(out, "\"temp_c\":%s%u.%04u,", neg ? "-" : "", int_c, frac_1e4);
++	if (w_port[0] < 7U)
++		fprintf(out, "\"active_port\":%u,", (unsigned int)w_port[0] + 1U);
++	else
++		fputs("\"active_port\":null,", out);
++	fprintf(out, "\"active_port_raw\":%u,", (unsigned int)w_port[0]);
++	fprintf(out, "\"power_good\":\"0x%02X\",", (unsigned int)w_pg[0]);
++	fprintf(out, "\"supply_interval_s\":%u,", (unsigned int)w_intv[0]);
++	fprintf(out, "\"sys_mv\":%u,", (unsigned int)poe_u16_le(w_sys));
++	fprintf(out, "\"power_fail_count\":%u", (unsigned int)poe_u16_le(w_pfc));
++	fputs("},\"sockets\":[", out);
++
++	for (sock = 0; sock < 7; sock++) {
++		uint8_t mv_op = (uint8_t)(0xA7U - (unsigned int)sock);
++		const uint8_t *w_mv = snap->wire[poe_op_to_index(mv_op)];
++		int active = (w_port[0] == (uint8_t)sock);
++
++		if (sock > 0)
++			fputc(',', out);
++		fprintf(out,
++			"{\"socket\":%d,\"channel\":\"P%d\",\"mv\":%u,\"active\":%s,\"raw\":[%u,%u]",
++			sock + 1, sock,
++			(unsigned int)poe_u16_le(w_mv),
++			active ? "true" : "false",
++			(unsigned int)w_mv[0], (unsigned int)w_mv[1]);
++
++		if (with_durations) {
++			const uint8_t *w_sd = snap->wire[poe_op_to_index((uint8_t)(0xC0U + sock))];
++			const uint8_t *w_pd = snap->wire[poe_op_to_index((uint8_t)(0xD0U + sock))];
++			fprintf(out, ",\"supply_duration\":%u,\"pg_duration\":%u",
++				(unsigned int)poe_u16_le(w_sd),
++				(unsigned int)poe_u16_le(w_pd));
++		}
++		fputc('}', out);
++	}
++
++	fputs("]}\n", out);
++}
++
++static int poe_parse_args(int argc, char **argv, int *json_mode_out,
++			  const char **cmd_out, char *errbuf, size_t errbuf_sz)
++{
++	int i;
++	int json_mode = 0;
++	const char *cmd = NULL;
++
++	for (i = 1; i < argc; i++) {
++		if (strcmp(argv[i], "--json") == 0) {
++			if (json_mode) {
++				poe_set_err(errbuf, errbuf_sz, "duplicate --json flag");
++				*json_mode_out = 1;
++				return -1;
++			}
++			json_mode = 1;
++		} else if (argv[i][0] == '-') {
++			poe_set_err(errbuf, errbuf_sz, "unknown flag '%s'", argv[i]);
++			*json_mode_out = json_mode;
++			return -1;
++		} else {
++			if (cmd != NULL) {
++				poe_set_err(errbuf, errbuf_sz, "unexpected extra argument '%s'", argv[i]);
++				*json_mode_out = json_mode;
++				return -1;
++			}
++			cmd = argv[i];
++		}
++	}
++
++	*json_mode_out = json_mode;
++	if (!cmd) {
++		poe_set_err(errbuf, errbuf_sz, "missing command");
++		return -1;
++	}
++	if (!poe_is_valid_group(cmd)) {
++		poe_set_err(errbuf, errbuf_sz, "rejected unknown or disallowed command '%s'", cmd);
++		return -1;
++	}
++	if (json_mode && strcmp(cmd, "status") != 0 && strcmp(cmd, "all") != 0) {
++		poe_set_err(errbuf, errbuf_sz, "--json is supported only with 'status' or 'all'");
++		return -1;
++	}
++
++	*cmd_out = cmd;
++	return 0;
++}
++
++typedef int (*poe_read_op_fn)(void *ctx, uint8_t op, uint8_t wire[2],
++			      char *errbuf, size_t errbuf_sz);
++
++static void poe_print_entry(const struct poe_cmd_desc *d, const uint8_t wire[2])
++{
++	char val[128];
++	char name_buf[64];
++
++	if (poe_format_value(d, wire, val, sizeof(val)) != 0)
++		return;
++
++	if (d->socket_num > 0)
++		snprintf(name_buf, sizeof(name_buf), "%s (Socket %d)",
++			 d->label, (int)d->socket_num);
++	else
++		snprintf(name_buf, sizeof(name_buf), "%s", d->label);
++
++	printf("0x%02X %-30s raw=[%02x %02x] %s\n",
++	       (unsigned int)d->op, name_buf,
++	       (unsigned int)wire[0], (unsigned int)wire[1], val);
++}
++
++static void poe_usage(const char *prog)
++{
++	fprintf(stderr,
++		"usage: %s [--json] <partnum|ver|mfg|temp|pg|supply|mv|pfcount|durations|status|all>\n",
++		prog);
++}
++
++static int poe_exec_with_ops(int argc, char **argv,
++			     const char *lock_path,
++			     unsigned int lock_timeout_ms,
++			     unsigned int lock_retry_us,
++			     poe_read_op_fn read_fn,
++			     void *read_ctx,
++			     FILE *out_stream)
++{
++	int json_mode = 0;
++	const char *cmd = NULL;
++	char errbuf[256];
++	int lock_fd;
++	int is_busy = 0;
++	struct poe_snapshot snap;
++	size_t i;
++	int run_all, run_status;
++	uint16_t partnum;
++
++	errbuf[0] = '\0';
++	if (poe_parse_args(argc, argv, &json_mode, &cmd, errbuf, sizeof(errbuf)) != 0) {
++		if (json_mode) {
++			poe_emit_json_error(out_stream, "usage", 2, errbuf);
++		} else {
++			if (errbuf[0] != '\0' && strcmp(errbuf, "missing command") != 0)
++				fprintf(stderr, "jrdu-poe-ro: %s\n", errbuf);
++			poe_usage(argv[0]);
++		}
++		return 2;
++	}
++
++	lock_fd = poe_acquire_lock(lock_path, lock_timeout_ms, lock_retry_us,
++				   errbuf, sizeof(errbuf), &is_busy);
++	if (lock_fd < 0) {
++		if (is_busy) {
++			if (json_mode)
++				poe_emit_json_error(out_stream, "busy", 75, errbuf);
++			else
++				fprintf(stderr, "jrdu-poe-ro: %s\n", errbuf);
++			return 75;
++		}
++		if (json_mode)
++			poe_emit_json_error(out_stream, "i2c", 1, errbuf);
++		else
++			fprintf(stderr, "jrdu-poe-ro: %s\n", errbuf);
++		return 1;
++	}
++
++	memset(&snap, 0, sizeof(snap));
++
++	/* Always verify MCU_PartNum (0xB2 == 0xBB82) before any other transfer */
++	if (read_fn(read_ctx, 0xB2, snap.wire[0], errbuf, sizeof(errbuf)) != 0) {
++		close(lock_fd);
++		if (json_mode)
++			poe_emit_json_error(out_stream, "i2c", 1, errbuf);
++		else
++			fprintf(stderr, "jrdu-poe-ro: %s\n", errbuf);
++		return 1;
++	}
++	snap.valid[0] = 1;
++
++	partnum = poe_u16_le(snap.wire[0]);
++	if (partnum != POE_EXPECTED_PARTNUM) {
++		snprintf(errbuf, sizeof(errbuf),
++			 "unexpected MCU_PartNum raw=[%02x %02x] decoded=0x%04X (expected 0x%04X); aborting",
++			 snap.wire[0][0], snap.wire[0][1],
++			 (unsigned int)partnum, POE_EXPECTED_PARTNUM);
++		close(lock_fd);
++		if (json_mode)
++			poe_emit_json_error(out_stream, "mcu_mismatch", 3, errbuf);
++		else
++			fprintf(stderr, "jrdu-poe-ro: %s\n", errbuf);
++		return json_mode ? 3 : 1;
++	}
++
++	run_all = (strcmp(cmd, "all") == 0);
++	run_status = (strcmp(cmd, "status") == 0);
++
++	if (!json_mode && strcmp(cmd, "partnum") == 0) {
++		poe_print_entry(&poe_whitelist[0], snap.wire[0]);
++		close(lock_fd);
++		return 0;
++	}
++
++	if (!json_mode && (run_all || run_status))
++		poe_print_entry(&poe_whitelist[0], snap.wire[0]);
++
++	for (i = 0; i < POE_WHITELIST_LEN; i++) {
++		const struct poe_cmd_desc *d = &poe_whitelist[i];
++
++		if (d->op == 0xB2)
++			continue;
++		if (run_status) {
++			if (!d->in_status)
++				continue;
++		} else if (!run_all && strcmp(d->group, cmd) != 0) {
++			continue;
++		}
++
++		if (read_fn(read_ctx, d->op, snap.wire[i], errbuf, sizeof(errbuf)) != 0) {
++			close(lock_fd);
++			if (json_mode)
++				poe_emit_json_error(out_stream, "i2c", 1, errbuf);
++			else
++				fprintf(stderr, "jrdu-poe-ro: %s\n", errbuf);
++			return 1;
++		}
++		snap.valid[i] = 1;
++
++		if (!json_mode)
++			poe_print_entry(d, snap.wire[i]);
++	}
++
++	if (json_mode)
++		poe_emit_json_success(out_stream, cmd, &snap);
++
++	close(lock_fd);
++	return 0;
++}
++
++#ifndef HOST_UNIT_TEST
++
++static int poe_is_retryable_err(int err)
++{
++	return (err == ENXIO || err == EIO || err == EREMOTEIO);
++}
++
++static int poe_i2c_xfer_read(int fd, uint8_t op, uint8_t wire[2],
++			     char *errbuf, size_t errbuf_sz)
++{
++	int attempt;
++
++	if (!poe_find_desc_by_op(op)) {
++		poe_set_err(errbuf, errbuf_sz,
++			    "opcode 0x%02X blocked by v1 whitelist", op);
++		return -EPERM;
++	}
++
++	for (attempt = 0; attempt < POE_MAX_ATTEMPTS; attempt++) {
++		uint8_t cmd_buf = op;
++		struct i2c_msg wmsg = {
++			.addr = POE_MCU_ADDR,
++			.flags = 0,
++			.len = 1,
++			.buf = &cmd_buf,
++		};
++		struct i2c_rdwr_ioctl_data wdata = {
++			.msgs = &wmsg,
++			.nmsgs = 1,
++		};
++		struct i2c_msg rmsg = {
++			.addr = POE_MCU_ADDR,
++			.flags = I2C_M_RD,
++			.len = 2,
++			.buf = wire,
++		};
++		struct i2c_rdwr_ioctl_data rdata = {
++			.msgs = &rmsg,
++			.nmsgs = 1,
++		};
++
++		/* Phase 1: 1-byte write + STOP */
++		if (ioctl(fd, I2C_RDWR, &wdata) < 0) {
++			int err = errno;
++			if (poe_is_retryable_err(err) && attempt + 1 < POE_MAX_ATTEMPTS) {
++				poe_sleep_us(POE_NACK_RETRY_US);
++				continue;
++			}
++			poe_set_err(errbuf, errbuf_sz,
++				    "I2C write cmd 0x%02X to 0x%02X failed: %s",
++				    op, POE_MCU_ADDR, strerror(err));
++			return -err;
++		}
++
++		/* Mandatory STOP -> 50 ms -> START gap before read */
++		poe_sleep_us(POE_INTER_MSG_US);
++
++		/* Phase 2: fresh START + 2-byte read + STOP */
++		wire[0] = 0;
++		wire[1] = 0;
++		if (ioctl(fd, I2C_RDWR, &rdata) < 0) {
++			int err = errno;
++			if (poe_is_retryable_err(err) && attempt + 1 < POE_MAX_ATTEMPTS) {
++				poe_sleep_us(POE_NACK_RETRY_US);
++				continue;
++			}
++			poe_set_err(errbuf, errbuf_sz,
++				    "I2C read cmd 0x%02X from 0x%02X failed: %s",
++				    op, POE_MCU_ADDR, strerror(err));
++			return -err;
++		}
++
++		return 0;
++	}
++
++	poe_set_err(errbuf, errbuf_sz, "I2C read cmd 0x%02X failed", op);
++	return -EIO;
++}
++
++struct poe_dev_ctx {
++	int fd;
++};
++
++static int poe_dev_read_cb(void *ctx, uint8_t op, uint8_t wire[2],
++			   char *errbuf, size_t errbuf_sz)
++{
++	struct poe_dev_ctx *dctx = (struct poe_dev_ctx *)ctx;
++	char dev_path[512];
++
++	if (dctx->fd < 0) {
++		if (poe_find_adapter_dev_err("/sys/class/i2c-dev", "/dev",
++					     dev_path, sizeof(dev_path),
++					     errbuf, errbuf_sz) != 0)
++			return -1;
++
++		dctx->fd = open(dev_path, O_RDWR);
++		if (dctx->fd < 0) {
++			poe_set_err(errbuf, errbuf_sz, "cannot open %s: %s",
++				    dev_path, strerror(errno));
++			return -1;
++		}
++	}
++
++	return poe_i2c_xfer_read(dctx->fd, op, wire, errbuf, errbuf_sz);
++}
++
++int main(int argc, char **argv)
++{
++	struct poe_dev_ctx ctx = { .fd = -1 };
++	int rc;
++
++	rc = poe_exec_with_ops(argc, argv,
++			       POE_LOCK_PATH, POE_LOCK_TIMEOUT_MS, POE_LOCK_RETRY_US,
++			       poe_dev_read_cb, &ctx, stdout);
++	if (ctx.fd >= 0)
++		close(ctx.fd);
++	return rc;
++}
++
++#endif /* !HOST_UNIT_TEST */

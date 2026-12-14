@@ -1,0 +1,399 @@
+Subject: [PATCH 6/6] rtl819x: add luci-app-jrdu-poe read-only Status -> Power / PoE page
+---
+diff --git a/package/luci/luci-app-jrdu-poe/Makefile b/package/luci/luci-app-jrdu-poe/Makefile
+new file mode 100644
+index 0000000..1b9dcd9
+--- /dev/null
++++ b/package/luci/luci-app-jrdu-poe/Makefile
+@@ -0,0 +1,51 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++include $(TOPDIR)/rules.mk
++
++PKG_NAME:=luci-app-jrdu-poe
++PKG_RELEASE:=1
++PKG_LICENSE:=GPL-2.0-only
++
++include $(INCLUDE_DIR)/package.mk
++
++define Package/luci-app-jrdu-poe
++  SECTION:=luci
++  CATEGORY:=LuCI
++  SUBMENU:=3. Applications
++  TITLE:=Read-only PoE status page for Comtrend JRDU4311
++  DEPENDS:=@TARGET_rtl819x +luci-base +rpcd +jsonfilter +jrdu-poe-ro
++  PKGARCH:=all
++endef
++
++define Package/luci-app-jrdu-poe/description
++  Read-only LuCI status page (Status -> Power / PoE) and rpcd backend
++  (jrdu.poe) exposing live TI MSP430 telemetry from /usr/bin/jrdu-poe-ro.
++endef
++
++define Build/Compile
++endef
++
++define Package/luci-app-jrdu-poe/install
++	$(INSTALL_DIR) $(1)/usr/libexec/rpcd
++	$(INSTALL_BIN) ./files/usr/libexec/rpcd/jrdu.poe $(1)/usr/libexec/rpcd/jrdu.poe
++	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
++	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/luci-app-jrdu-poe.json \
++		$(1)/usr/share/rpcd/acl.d/luci-app-jrdu-poe.json
++	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d
++	$(INSTALL_DATA) ./files/usr/share/luci/menu.d/luci-app-jrdu-poe.json \
++		$(1)/usr/share/luci/menu.d/luci-app-jrdu-poe.json
++	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/status
++	$(INSTALL_DATA) ./files/www/luci-static/resources/view/status/poe.js \
++		$(1)/www/luci-static/resources/view/status/poe.js
++endef
++
++define Package/luci-app-jrdu-poe/postinst
++[ -n "$${IPKG_INSTROOT}" ] || {
++	rm -f /tmp/luci-indexcache.*
++	rm -rf /tmp/luci-modulecache/
++	/etc/init.d/rpcd reload 2>/dev/null
++	exit 0
++}
++endef
++
++$(eval $(call BuildPackage,luci-app-jrdu-poe))
+diff --git a/package/luci/luci-app-jrdu-poe/files/usr/libexec/rpcd/jrdu.poe b/package/luci/luci-app-jrdu-poe/files/usr/libexec/rpcd/jrdu.poe
+new file mode 100755
+index 0000000..803dfea
+--- /dev/null
++++ b/package/luci/luci-app-jrdu-poe/files/usr/libexec/rpcd/jrdu.poe
+@@ -0,0 +1,53 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++
++emit_exec_failed() {
++	local code="$1"
++	local msg="$2"
++
++	printf '{"schema":1,"ok":false,"error":"exec_failed","message":"%s","code":%d}\n' \
++		"$msg" "$code"
++}
++
++run_poe() {
++	local mode="$1"
++	local out rc
++
++	if [ ! -x /usr/bin/jrdu-poe-ro ]; then
++		emit_exec_failed 127 "jrdu-poe-ro binary not found"
++		return 0
++	fi
++
++	out=$(/usr/bin/jrdu-poe-ro --json "$mode" 2>/dev/null)
++	rc=$?
++
++	if [ -n "$out" ] && printf '%s\n' "$out" | /usr/bin/jsonfilter -q -e '@.schema' -e '@.ok' >/dev/null 2>&1; then
++		printf '%s\n' "$out"
++	else
++		emit_exec_failed "$rc" "jrdu-poe-ro execution failed or returned invalid JSON"
++	fi
++}
++
++case "$1" in
++	list)
++		[ $# -eq 1 ] || exit 1
++		printf '{"status":{},"all":{}}\n'
++		;;
++	call)
++		case "$2" in
++			status|all)
++				[ $# -eq 2 ] || {
++					emit_exec_failed 2 "invalid arguments"
++					exit 1
++				}
++				run_poe "$2"
++				;;
++			*)
++				exit 1
++				;;
++		esac
++		;;
++	*)
++		exit 1
++		;;
++esac
+diff --git a/package/luci/luci-app-jrdu-poe/files/usr/share/luci/menu.d/luci-app-jrdu-poe.json b/package/luci/luci-app-jrdu-poe/files/usr/share/luci/menu.d/luci-app-jrdu-poe.json
+new file mode 100644
+index 0000000..68b194d
+--- /dev/null
++++ b/package/luci/luci-app-jrdu-poe/files/usr/share/luci/menu.d/luci-app-jrdu-poe.json
+@@ -0,0 +1,13 @@
++{
++	"admin/status/poe": {
++		"title": "Power / PoE",
++		"order": 8,
++		"action": {
++			"type": "view",
++			"path": "status/poe"
++		},
++		"depends": {
++			"acl": [ "luci-app-jrdu-poe" ]
++		}
++	}
++}
+diff --git a/package/luci/luci-app-jrdu-poe/files/usr/share/rpcd/acl.d/luci-app-jrdu-poe.json b/package/luci/luci-app-jrdu-poe/files/usr/share/rpcd/acl.d/luci-app-jrdu-poe.json
+new file mode 100644
+index 0000000..456814c
+--- /dev/null
++++ b/package/luci/luci-app-jrdu-poe/files/usr/share/rpcd/acl.d/luci-app-jrdu-poe.json
+@@ -0,0 +1,10 @@
++{
++	"luci-app-jrdu-poe": {
++		"description": "Grant read-only access to JRDU4311 PoE MCU telemetry",
++		"read": {
++			"ubus": {
++				"jrdu.poe": [ "status", "all" ]
++			}
++		}
++	}
++}
+diff --git a/package/luci/luci-app-jrdu-poe/files/www/luci-static/resources/view/status/poe.js b/package/luci/luci-app-jrdu-poe/files/www/luci-static/resources/view/status/poe.js
+new file mode 100644
+index 0000000..a04d0d3
+--- /dev/null
++++ b/package/luci/luci-app-jrdu-poe/files/www/luci-static/resources/view/status/poe.js
+@@ -0,0 +1,240 @@
++'use strict';
++'require dom';
++'require rpc';
++'require view';
++
++const callPoeAll = rpc.declare({
++	object: 'jrdu.poe',
++	method: 'all',
++	expect: {
++		'': {
++			schema: 1,
++			ok: false,
++			error: 'rpc',
++			message: _('Invalid response from RPC daemon'),
++			code: -1
++		}
++	}
++});
++
++function hexByte(n) {
++	return (Number(n) & 0xff).toString(16).padStart(2, '0');
++}
++
++function formatRawBytes(raw) {
++	if (!Array.isArray(raw) || raw.length < 2)
++		return '-';
++
++	return '[' + hexByte(raw[0]) + ' ' + hexByte(raw[1]) + ']';
++}
++
++function formatMvVolts(mv) {
++	if (typeof mv !== 'number' || !Number.isFinite(mv))
++		return '-';
++
++	return '%d mV (%s V)'.format(mv, (mv / 1000).toFixed(3));
++}
++
++function formatActivePort(mcu) {
++	if (!mcu || typeof mcu !== 'object')
++		return '-';
++
++	const rawStr = (typeof mcu.active_port_raw === 'number')
++		? ('0x' + hexByte(mcu.active_port_raw).toUpperCase())
++		: '-';
++
++	if (typeof mcu.active_port === 'number' && mcu.active_port >= 1 && mcu.active_port <= 7) {
++		const note = (mcu.active_port === 7)
++			? _('verified on hardware')
++			: _('[INFERRED] P0..P5 mapping');
++		return _('Socket %d (%s, %s)').format(mcu.active_port, rawStr, note);
++	}
++
++	return _('None / Other (%s)').format(rawStr);
++}
++
++function formatCounter(val) {
++	if (typeof val !== 'number' || !Number.isFinite(val))
++		return '-';
++
++	return String(val);
++}
++
++return view.extend({
++	load() {
++		return callPoeAll().catch(function(err) {
++			return {
++				schema: 1,
++				ok: false,
++				error: 'rpc_failed',
++				message: (err && err.message) ? err.message : _('RPC call failed'),
++				code: -1
++			};
++		});
++	},
++
++	buildErrorBanner(data) {
++		if (!data || data.ok === true)
++			return E('div', { 'style': 'display:none' });
++
++		const errTag = data.error ? String(data.error) : 'unknown';
++		const errMsg = data.message ? String(data.message) : _('Unable to read PoE MCU telemetry.');
++		const errCode = (data.code !== undefined && data.code !== null) ? String(data.code) : '?';
++
++		return E('div', { 'class': 'alert-message warning' }, [
++			E('strong', {}, [ _('PoE Telemetry Error (%s, code %s): ').format(errTag, errCode) ]),
++			E('span', {}, [ errMsg ]),
++			' ',
++			E('span', {}, [ _('Use Refresh to retry.') ])
++		]);
++	},
++
++	buildMcuRows(data) {
++		if (!data || data.ok !== true || !data.mcu || typeof data.mcu !== 'object')
++			return [];
++
++		const m = data.mcu;
++		const tempStr = (typeof m.temp_c === 'number' && Number.isFinite(m.temp_c))
++			? (m.temp_c.toFixed(4) + ' °C')
++			: '-';
++		const intervalStr = (typeof m.supply_interval_s === 'number' && Number.isFinite(m.supply_interval_s))
++			? ('%d s'.format(m.supply_interval_s))
++			: '-';
++		const sysMvStr = (typeof m.sys_mv === 'number' && Number.isFinite(m.sys_mv))
++			? ('%d mV'.format(m.sys_mv))
++			: '-';
++
++		return [
++			[ _('MCU PartNum'), m.partnum || '-' ],
++			[ _('MCU Firmware'), m.fw || '-' ],
++			[ _('MCU Manufacturer'), m.manufacturer || '-' ],
++			[ _('Board Temperature'), tempStr ],
++			[ _('Active PoE-In Port'), formatActivePort(m) ],
++			[ _('PowerGood'), m.power_good || '-' ],
++			[ _('Supply Change Interval'), intervalStr ],
++			[ _('System Voltage (SYS_mV)'), sysMvStr ],
++			[ _('Power Failure Count'), formatCounter(m.power_fail_count) ]
++		];
++	},
++
++	buildSocketRows(data) {
++		if (!data || data.ok !== true || !Array.isArray(data.sockets))
++			return [];
++
++		return data.sockets.map(function(s) {
++			const sockNum = (typeof s.socket === 'number') ? String(s.socket) : '-';
++			const badge = s.active
++				? E('span', { 'class': 'ifacebadge', 'style': 'font-weight:bold' }, [ _('Active') ])
++				: E('span', { 'class': 'ifacebadge' }, [ _('Idle') ]);
++
++			return [
++				_('Socket %s').format(sockNum),
++				s.channel ? String(s.channel) : '-',
++				formatMvVolts(s.mv),
++				badge,
++				formatCounter(s.supply_duration),
++				formatCounter(s.pg_duration),
++				E('code', {}, [ formatRawBytes(s.raw) ])
++			];
++		});
++	},
++
++	renderState(container, data) {
++		const errSlot = container.querySelector('#jrdu-poe-error');
++		const mcuTable = container.querySelector('#jrdu-poe-mcu-table');
++		const sockTable = container.querySelector('#jrdu-poe-sockets-table');
++
++		if (errSlot)
++			dom.content(errSlot, this.buildErrorBanner(data));
++
++		if (mcuTable) {
++			cbi_update_table(
++				mcuTable,
++				this.buildMcuRows(data),
++				E('em', {}, [ _('No MCU telemetry available') ])
++			);
++		}
++
++		if (sockTable) {
++			cbi_update_table(
++				sockTable,
++				this.buildSocketRows(data),
++				E('em', {}, [ _('No socket telemetry available') ])
++			);
++		}
++	},
++
++	render(data) {
++		const self = this;
++
++		const refreshBtn = E('button', {
++			'type': 'button',
++			'class': 'cbi-button cbi-button-action',
++			'click': function(ev) {
++				const btn = ev.currentTarget;
++				btn.disabled = true;
++
++				return callPoeAll().then(function(res) {
++					self.renderState(root, res);
++				}).catch(function(err) {
++					self.renderState(root, {
++						schema: 1,
++						ok: false,
++						error: 'rpc_failed',
++						message: (err && err.message) ? err.message : _('RPC call failed'),
++						code: -1
++					});
++				}).finally(function() {
++					btn.disabled = false;
++				});
++			}
++		}, [ _('Refresh') ]);
++
++		const mcuTable = E('table', { 'id': 'jrdu-poe-mcu-table', 'class': 'table' }, [
++			E('tr', { 'class': 'tr table-titles' }, [
++				E('th', { 'class': 'th' }, [ _('Parameter') ]),
++				E('th', { 'class': 'th' }, [ _('Value') ])
++			])
++		]);
++
++		const sockTable = E('table', { 'id': 'jrdu-poe-sockets-table', 'class': 'table' }, [
++			E('tr', { 'class': 'tr table-titles' }, [
++				E('th', { 'class': 'th' }, [ _('Socket #') ]),
++				E('th', { 'class': 'th' }, [ _('Channel') ]),
++				E('th', { 'class': 'th' }, [ _('Voltage') ]),
++				E('th', { 'class': 'th' }, [ _('Active Supply') ]),
++				E('th', { 'class': 'th' }, [ _('Supply Duration') ]),
++				E('th', { 'class': 'th' }, [ _('PowerGood Duration') ]),
++				E('th', { 'class': 'th' }, [ _('Raw Bytes') ])
++			])
++		]);
++
++		const root = E('div', { 'class': 'cbi-map' }, [
++			E('h2', {}, [ _('Power / PoE') ]),
++			E('div', { 'class': 'cbi-map-descr' }, [
++				_('Read-only TI MSP430 telemetry from the JRDU4311 I2C PoE controller (0x48).'),
++				' ',
++				refreshBtn
++			]),
++			E('div', { 'id': 'jrdu-poe-error', 'style': 'margin-bottom:10px' }),
++			E('div', { 'class': 'cbi-section' }, [
++				E('h3', {}, [ _('MCU & System Power') ]),
++				mcuTable
++			]),
++			E('div', { 'class': 'cbi-section' }, [
++				E('h3', {}, [ _('Front Sockets 1–7 (Reverse-PoE Input)') ]),
++				sockTable,
++				E('p', { 'class': 'cbi-value-description', 'style': 'margin-top:8px' }, [
++					_('Note: Socket 8 (48 V PoE-Out) has no MCU telemetry or software switch. Socket 7 (P6) mapping is hardware-verified; Sockets 1–6 (P0–P5) are inferred from sequential channel ordering. Duration values are raw 16-bit MCU counters.')
++				])
++			])
++		]);
++
++		this.renderState(root, data);
++		return root;
++	},
++
++	handleSaveApply: null,
++	handleSave: null,
++	handleReset: null
++});

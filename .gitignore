@@ -1,0 +1,10 @@
+*.bin
+*.cr6c
+*.ubi
+*.squashfs
+*.img
+*.log
+*.tmp
+dl/
+build/
+out/

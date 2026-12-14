@@ -1,0 +1,619 @@
+Subject: [PATCH 2/6] rtl819x: add lzma-loader NIC quiesce and RTL8197F SPI-NAND support
+---
+diff --git a/target/linux/rtl819x/image/lzma-loader/src/board.c b/target/linux/rtl819x/image/lzma-loader/src/board.c
+index 08629d3..845178f 100644
+--- a/target/linux/rtl819x/image/lzma-loader/src/board.c
++++ b/target/linux/rtl819x/image/lzma-loader/src/board.c
+@@ -43,5 +43,17 @@ void board_putc(int ch)
+ 
+ void board_init(void)
+ {
+-
++#ifndef __RLX__
++	/*
++	 * If the bootloader left switch-core DMA active (0xB8000010 bit 11 set),
++	 * quiesce the SoC NIC TX/RX rings before kernel decompression touches
++	 * the 0x80028048..0x80029E88 RX ring area.
++	 */
++	if (READREG(KSEG1ADDR(0x18000010)) & (1U << 11)) {
++		WRITEREG(KSEG1ADDR(0x18010028), 0x00000000U);
++		WRITEREG(KSEG1ADDR(0x18010000), 0x00000000U);
++		WRITEREG(KSEG1ADDR(0x1801002C), 0xFFFFFFFFU);
++		__asm__ __volatile__("sync" ::: "memory");
++	}
++#endif
+ }
+diff --git a/target/linux/rtl819x/patches-6.18/741-spi-realtek-rtl-snand-rtl8197f.patch b/target/linux/rtl819x/patches-6.18/741-spi-realtek-rtl-snand-rtl8197f.patch
+new file mode 100644
+index 0000000..8959927
+--- /dev/null
++++ b/target/linux/rtl819x/patches-6.18/741-spi-realtek-rtl-snand-rtl8197f.patch
+@@ -0,0 +1,492 @@
++--- a/drivers/spi/Kconfig
+++++ b/drivers/spi/Kconfig
++@@ -892,7 +892,8 @@
++ 
++ config SPI_REALTEK_SNAND
++ 	tristate "Realtek SPI-NAND Flash Controller"
++-	depends on MACH_REALTEK_RTL || COMPILE_TEST
+++	depends on MACH_REALTEK_RTL || SOC_RTL8197F || COMPILE_TEST
++ 	select REGMAP
+++	select REGMAP_MMIO
++ 	help
++ 	  This enables support for the SPI-NAND Flash controller on
++--- a/drivers/spi/spi-realtek-rtl-snand.c	2026-07-30 16:35:57.000000000 +0530
+++++ b/drivers/spi/spi-realtek-rtl-snand.c	2026-12-13 20:01:10.926980189 +0530
++@@ -3,14 +3,20 @@
++ #include <linux/completion.h>
++ #include <linux/dma-mapping.h>
++ #include <linux/interrupt.h>
+++#include <linux/io.h>
++ #include <linux/mod_devicetable.h>
++ #include <linux/platform_device.h>
+++#include <linux/property.h>
++ #include <linux/regmap.h>
++ #include <linux/spi/spi.h>
++ #include <linux/spi/spi-mem.h>
++ 
++ #define SNAFCFR 0x00
++ #define   SNAFCFR_DMA_IE BIT(20)
+++#define   SNAFCFR_READ_LAT_MASK (0x3U << 8)
+++#define   SNAFCFR_READ_LAT_2 (0x2U << 8)
+++#define   SNAFCFR_SPI_CFG_MASK (0x7U << 4)
+++#define   SNAFCFR_SPI_CFG_VAL (0x7U << 4)
++ #define SNAFCCR 0x04
++ #define SNAFWCMR 0x08
++ #define SNAFRCMR 0x0c
++@@ -25,14 +31,41 @@
++ #define  SNAFSR_NFCOS BIT(3)
++ #define  SNAFSR_NFDRS BIT(2)
++ #define  SNAFSR_NFDWS BIT(1)
+++#define  SNAFSR_CS_HIGH BIT(0)
+++
+++#define RTL8197F_CLK_MANAGE2_PHYS	0x18000014UL
+++#define RTL8197F_CLK_SPINAND_MASK	0x00180000U
+++#define RTL8197F_PINMUX06_PHYS		0x18000818UL
+++#define RTL8197F_PINMUX06_MASK		0xFF000000U
+++#define RTL8197F_PINMUX06_VAL		0x33000000U
+++#define RTL8197F_PINMUX07_PHYS		0x1800081CUL
+++#define RTL8197F_PINMUX07_MASK		0xFFFF0000U
+++#define RTL8197F_PINMUX07_VAL		0x33330000U
++ 
++ #define CMR_LEN(len) ((len) - 1)
++ #define CMR_WID(width) (((width) >> 1) << 28)
++ 
+++struct rtl_snand_quirks {
+++	bool is_rtl8197f;
+++	bool no_dma;
+++	bool single_io;
+++	bool check_clk_pinmux;
+++	bool init_timing;
+++};
+++
+++static const struct rtl_snand_quirks rtl8197f_snand_quirks = {
+++	.is_rtl8197f = true,
+++	.no_dma = true,
+++	.single_io = true,
+++	.check_clk_pinmux = true,
+++	.init_timing = true,
+++};
+++
++ struct rtl_snand {
++ 	struct device *dev;
++ 	struct regmap *regmap;
++ 	struct completion comp;
+++	const struct rtl_snand_quirks *quirks;
++ };
++ 
++ static irqreturn_t rtl_snand_irq(int irq, void *data)
++@@ -53,17 +86,51 @@
++ static bool rtl_snand_supports_op(struct spi_mem *mem,
++ 				  const struct spi_mem_op *op)
++ {
+++	struct rtl_snand *snand = spi_controller_get_devdata(mem->spi->controller);
+++
++ 	if (!spi_mem_default_supports_op(mem, op))
++ 		return false;
++ 	if (op->cmd.nbytes != 1 || op->cmd.buswidth != 1)
++ 		return false;
+++	if (snand->quirks && snand->quirks->single_io) {
+++		if (op->addr.nbytes && op->addr.buswidth != 1)
+++			return false;
+++		if (op->dummy.nbytes && op->dummy.buswidth != 1)
+++			return false;
+++		if (op->data.dir != SPI_MEM_NO_DATA && op->data.buswidth != 1)
+++			return false;
+++	}
++ 	return true;
++ }
++ 
+++static int rtl_snand_wait_ready(struct rtl_snand *snand)
+++{
+++	u32 val = 0;
+++
+++	if (snand->quirks && snand->quirks->is_rtl8197f)
+++		return regmap_read_poll_timeout(snand->regmap, SNAFSR, val,
+++						!(val & (SNAFSR_NFCOS | SNAFSR_NFDRS | SNAFSR_NFDWS)),
+++						0, 10 * USEC_PER_MSEC);
+++
+++	return regmap_read_poll_timeout(snand->regmap, SNAFSR, val, !(val & SNAFSR_NFCOS),
+++					0, 2 * USEC_PER_MSEC);
+++}
+++
++ static void rtl_snand_set_cs(struct rtl_snand *snand, int cs, bool active)
++ {
++ 	u32 val;
++ 
+++	if (snand->quirks && snand->quirks->is_rtl8197f && cs == 0) {
+++		u32 sr = 0;
+++
+++		regmap_write(snand->regmap, SNAFCCR, active ? 0U : 1U);
+++		regmap_read_poll_timeout(snand->regmap, SNAFSR, sr,
+++					 active ? ((sr & SNAFSR_CS_HIGH) == 0 && !(sr & SNAFSR_NFCOS))
+++						: ((sr & SNAFSR_CS_HIGH) != 0 && !(sr & SNAFSR_NFCOS)),
+++					 0, 10 * USEC_PER_MSEC);
+++		return;
+++	}
+++
++ 	if (active)
++ 		val = ~(1 << (4 * cs));
++ 	else
++@@ -72,14 +139,6 @@
++ 	regmap_write(snand->regmap, SNAFCCR, val);
++ }
++ 
++-static int rtl_snand_wait_ready(struct rtl_snand *snand)
++-{
++-	u32 val;
++-
++-	return regmap_read_poll_timeout(snand->regmap, SNAFSR, val, !(val & SNAFSR_NFCOS),
++-					0, 2 * USEC_PER_MSEC);
++-}
++-
++ static int rtl_snand_xfer_head(struct rtl_snand *snand, int cs, const struct spi_mem_op *op)
++ {
++ 	int ret;
++@@ -87,6 +146,96 @@
++ 
++ 	rtl_snand_set_cs(snand, cs, true);
++ 
+++	if (snand->quirks && snand->quirks->is_rtl8197f &&
+++	    op->dummy.nbytes && op->dummy.buswidth == 1) {
+++		if (op->addr.nbytes == 0 && op->dummy.nbytes <= 3) {
+++			/* Pack 1B opcode + dummy into one TX word (matches boot2/ctrl.c). */
+++			val = (u32)op->cmd.opcode << 24;
+++			len = 1 + op->dummy.nbytes;
+++
+++			ret = rtl_snand_wait_ready(snand);
+++			if (ret)
+++				return ret;
+++
+++			ret = regmap_write(snand->regmap, SNAFWCMR, CMR_LEN(len));
+++			if (ret)
+++				return ret;
+++
+++			ret = regmap_write(snand->regmap, SNAFWDR, val);
+++			if (ret)
+++				return ret;
+++
+++			return rtl_snand_wait_ready(snand);
+++		}
+++
+++		if (op->addr.nbytes && op->addr.buswidth == 1 &&
+++		    op->addr.nbytes + op->dummy.nbytes <= 4) {
+++			/* Send 1B opcode, then pack 1S addr + dummy into one TX word. */
+++			ret = rtl_snand_wait_ready(snand);
+++			if (ret)
+++				return ret;
+++
+++			ret = regmap_write(snand->regmap, SNAFWCMR, CMR_LEN(1));
+++			if (ret)
+++				return ret;
+++
+++			ret = regmap_write(snand->regmap, SNAFWDR,
+++					   (u32)op->cmd.opcode << 24);
+++			if (ret)
+++				return ret;
+++
+++			ret = rtl_snand_wait_ready(snand);
+++			if (ret)
+++				return ret;
+++
+++			len = op->addr.nbytes + op->dummy.nbytes;
+++			val = (u32)(op->addr.val << ((4 - op->addr.nbytes) * 8));
+++
+++			ret = regmap_write(snand->regmap, SNAFWCMR, CMR_LEN(len));
+++			if (ret)
+++				return ret;
+++
+++			ret = regmap_write(snand->regmap, SNAFWDR, val);
+++			if (ret)
+++				return ret;
+++
+++			return rtl_snand_wait_ready(snand);
+++		}
+++	}
+++
+++	if (snand->quirks && snand->quirks->is_rtl8197f &&
+++	    op->data.dir == SPI_MEM_DATA_OUT &&
+++	    op->addr.nbytes == 2 && op->addr.buswidth == 1 &&
+++	    op->dummy.nbytes == 0) {
+++		/* Frame Program Load (0x02/0x84) as 1B opcode then 2B column (matches boot2 0xa00073dc). */
+++		ret = rtl_snand_wait_ready(snand);
+++		if (ret)
+++			return ret;
+++
+++		ret = regmap_write(snand->regmap, SNAFWCMR, CMR_LEN(1));
+++		if (ret)
+++			return ret;
+++
+++		ret = regmap_write(snand->regmap, SNAFWDR, (u32)op->cmd.opcode << 24);
+++		if (ret)
+++			return ret;
+++
+++		ret = rtl_snand_wait_ready(snand);
+++		if (ret)
+++			return ret;
+++
+++		ret = regmap_write(snand->regmap, SNAFWCMR, CMR_LEN(2));
+++		if (ret)
+++			return ret;
+++
+++		ret = regmap_write(snand->regmap, SNAFWDR,
+++				   (u32)((op->addr.val & 0xFFFFULL) << 16));
+++		if (ret)
+++			return ret;
+++
+++		return rtl_snand_wait_ready(snand);
+++	}
+++
++ 	val = op->cmd.opcode << 24;
++ 	len = 1;
++ 	if (op->addr.nbytes && op->addr.buswidth == 1) {
++@@ -155,6 +304,9 @@
++ 
++ static int rtl_snand_xfer(struct rtl_snand *snand, int cs, const struct spi_mem_op *op)
++ {
+++	bool force_1b_rx = snand->quirks && snand->quirks->is_rtl8197f &&
+++			   op->data.dir == SPI_MEM_DATA_IN &&
+++			   op->data.nbytes < 16;
++ 	unsigned int pos, nbytes;
++ 	int ret;
++ 	u32 val, len = 0;
++@@ -176,6 +328,27 @@
++ 			if (ret)
++ 				goto out_deselect;
++ 
+++			if (snand->quirks && snand->quirks->is_rtl8197f &&
+++			    (force_1b_rx || nbytes < 4)) {
+++				/* RTL8197F 1-byte RX (SNAFRCR=0) lands in SNAFRDR[31:24]. */
+++				ret = regmap_write(snand->regmap, SNAFRCMR,
+++						   CMR_WID(op->data.buswidth) | CMR_LEN(1));
+++				if (ret)
+++					goto out_deselect;
+++
+++				ret = rtl_snand_wait_ready(snand);
+++				if (ret)
+++					goto out_deselect;
+++
+++				ret = regmap_read(snand->regmap, SNAFRDR, &val);
+++				if (ret)
+++					goto out_deselect;
+++
+++				((u8 *)op->data.buf.in)[pos] = (u8)((val >> 24) & 0xFFU);
+++				pos += 1;
+++				continue;
+++			}
+++
++ 			ret = regmap_write(snand->regmap, SNAFRCMR,
++ 					   CMR_WID(op->data.buswidth) | CMR_LEN(nbytes));
++ 			if (ret)
++@@ -202,6 +375,25 @@
++ 			if (nbytes > 4)
++ 				nbytes = 4;
++ 
+++			if (snand->quirks && snand->quirks->is_rtl8197f && nbytes < 4) {
+++				/* RTL8197F 1-byte PIO TX (SNAFWCR=0) shifts out SNAFWDR[31:24]. */
+++				val = ((u32)((const u8 *)op->data.buf.out)[pos]) << 24;
+++				pos += 1;
+++
+++				ret = regmap_write(snand->regmap, SNAFWCMR, CMR_LEN(1));
+++				if (ret)
+++					goto out_deselect;
+++
+++				ret = regmap_write(snand->regmap, SNAFWDR, val);
+++				if (ret)
+++					goto out_deselect;
+++
+++				ret = rtl_snand_wait_ready(snand);
+++				if (ret)
+++					goto out_deselect;
+++				continue;
+++			}
+++
++ 			memcpy(&val, op->data.buf.out + pos, nbytes);
++ 
++ 			pos += nbytes;
++@@ -334,10 +526,33 @@
++ 		op->dummy.nbytes, op->addr.val, op->addr.buswidth,
++ 		op->addr.nbytes, op->data.buswidth, op->data.nbytes);
++ 
++-	if (rtl_snand_dma_op(op))
+++	if (snand->quirks && snand->quirks->is_rtl8197f && op->cmd.opcode == 0x1F) {
+++		u8 feat_val = (op->data.dir == SPI_MEM_DATA_OUT && op->data.nbytes) ?
+++			((const u8 *)op->data.buf.out)[0] : 0;
+++
+++		dev_info(snand->dev, "spi-nand SET_FEATURE reg=0x%02llx val=0x%02x\n",
+++			 op->addr.val, feat_val);
+++	}
+++
+++	if (!(snand->quirks && snand->quirks->no_dma) && rtl_snand_dma_op(op))
++ 		return rtl_snand_dma_xfer(snand, cs, op);
++-	else
++-		return rtl_snand_xfer(snand, cs, op);
+++
+++	{
+++		int ret = rtl_snand_xfer(snand, cs, op);
+++
+++		if (!ret && snand->quirks && snand->quirks->is_rtl8197f &&
+++		    op->cmd.opcode == 0x0F && op->addr.nbytes == 1 &&
+++		    op->addr.val == 0xC0 && op->data.dir == SPI_MEM_DATA_IN &&
+++		    op->data.nbytes == 1) {
+++			u8 st = ((const u8 *)op->data.buf.in)[0];
+++
+++			if (!(st & 0x01) && (st & 0x0C))
+++				dev_err(snand->dev,
+++					"spi-nand 0xC0 error status=0x%02x (ERS_FAIL=%u PGM_FAIL=%u)\n",
+++					st, !!(st & 0x04), !!(st & 0x08));
+++		}
+++		return ret;
+++	}
++ }
++ 
++ static const struct spi_controller_mem_ops rtl_snand_mem_ops = {
++@@ -345,7 +560,77 @@
++ 	.exec_op = rtl_snand_exec_op,
++ };
++ 
+++static int rtl_snand_check_soc_rtl8197f(struct device *dev)
+++{
+++	void __iomem *r;
+++	u32 clk2, pm6, pm7;
+++
+++	r = ioremap(RTL8197F_CLK_MANAGE2_PHYS, 4);
+++	if (!r)
+++		return -ENOMEM;
+++	clk2 = readl(r);
+++	iounmap(r);
+++
+++	r = ioremap(RTL8197F_PINMUX06_PHYS, 4);
+++	if (!r)
+++		return -ENOMEM;
+++	pm6 = readl(r);
+++	iounmap(r);
+++
+++	r = ioremap(RTL8197F_PINMUX07_PHYS, 4);
+++	if (!r)
+++		return -ENOMEM;
+++	pm7 = readl(r);
+++	iounmap(r);
+++
+++	if ((clk2 & RTL8197F_CLK_SPINAND_MASK) != RTL8197F_CLK_SPINAND_MASK) {
+++		dev_err(dev, "ABORT: SPI-NAND clock gate off (0x18000014=0x%08x)\n",
+++			clk2);
+++		return -ENODEV;
+++	}
+++	if ((pm6 & RTL8197F_PINMUX06_MASK) != RTL8197F_PINMUX06_VAL ||
+++	    (pm7 & RTL8197F_PINMUX07_MASK) != RTL8197F_PINMUX07_VAL) {
+++		dev_err(dev, "ABORT: SPI-NAND pinmux mismatch (0818=0x%08x 081C=0x%08x)\n",
+++			pm6, pm7);
+++		return -ENODEV;
+++	}
+++
+++	dev_info(dev, "SoC ok: CLK_MANAGE2=0x%08x PINMUX06=0x%08x PINMUX07=0x%08x\n",
+++		 clk2, pm6, pm7);
+++	return 0;
+++}
+++
+++static int rtl_snand_init_timing(struct rtl_snand *snand)
+++{
+++	u32 orig_cfr = 0, new_cfr = 0, sfsr = 0;
+++	int ret;
+++
+++	ret = rtl_snand_wait_ready(snand);
+++	if (ret)
+++		return ret;
+++
+++	rtl_snand_set_cs(snand, 0, false);
+++
+++	ret = regmap_read(snand->regmap, SNAFCFR, &orig_cfr);
+++	if (ret)
+++		return ret;
+++
+++	new_cfr = (orig_cfr & ~(SNAFCFR_READ_LAT_MASK | SNAFCFR_SPI_CFG_MASK)) |
+++		  SNAFCFR_READ_LAT_2 | SNAFCFR_SPI_CFG_VAL;
+++	ret = regmap_write(snand->regmap, SNAFCFR, new_cfr);
+++	if (ret)
+++		return ret;
+++
+++	regmap_read(snand->regmap, SNAFCFR, &new_cfr);
+++	regmap_read(snand->regmap, SNAFSR, &sfsr);
+++	dev_info(snand->dev,
+++		 "rtl8197f-snand: PIO-only 1S-1S-1S init SNAFCFR=0x%08x->0x%08x SNAFSR=0x%08x\n",
+++		 orig_cfr, new_cfr, sfsr);
+++	return 0;
+++}
+++
++ static const struct of_device_id rtl_snand_match[] = {
+++	{ .compatible = "realtek,rtl8197f-snand", .data = &rtl8197f_snand_quirks },
++ 	{ .compatible = "realtek,rtl9301-snand" },
++ 	{ .compatible = "realtek,rtl9302b-snand" },
++ 	{ .compatible = "realtek,rtl9302c-snand" },
++@@ -359,6 +644,7 @@
++ 	struct rtl_snand *snand;
++ 	struct device *dev = &pdev->dev;
++ 	struct spi_controller *ctrl;
+++	const struct rtl_snand_quirks *quirks;
++ 	void __iomem *base;
++ 	const struct regmap_config rc = {
++ 		.reg_bits	= 32,
++@@ -367,12 +653,20 @@
++ 	};
++ 	int irq, ret;
++ 
+++	quirks = device_get_match_data(dev);
+++	if (quirks && quirks->check_clk_pinmux) {
+++		ret = rtl_snand_check_soc_rtl8197f(dev);
+++		if (ret)
+++			return ret;
+++	}
+++
++ 	ctrl = devm_spi_alloc_host(dev, sizeof(*snand));
++ 	if (!ctrl)
++ 		return -ENOMEM;
++ 
++ 	snand = spi_controller_get_devdata(ctrl);
++ 	snand->dev = dev;
+++	snand->quirks = quirks;
++ 
++ 	base = devm_platform_ioremap_resource(pdev, 0);
++ 	if (IS_ERR(base))
++@@ -384,22 +678,31 @@
++ 
++ 	init_completion(&snand->comp);
++ 
++-	irq = platform_get_irq(pdev, 0);
++-	if (irq < 0)
++-		return irq;
+++	if (!(quirks && quirks->no_dma)) {
+++		irq = platform_get_irq(pdev, 0);
+++		if (irq < 0)
+++			return irq;
++ 
++-	ret = dma_set_mask(snand->dev, DMA_BIT_MASK(32));
++-	if (ret)
++-		return dev_err_probe(dev, ret, "failed to set DMA mask\n");
+++		ret = dma_set_mask(snand->dev, DMA_BIT_MASK(32));
+++		if (ret)
+++			return dev_err_probe(dev, ret, "failed to set DMA mask\n");
++ 
++-	ret = devm_request_irq(dev, irq, rtl_snand_irq, 0, "rtl-snand", snand);
++-	if (ret)
++-		return dev_err_probe(dev, ret, "failed to request irq\n");
+++		ret = devm_request_irq(dev, irq, rtl_snand_irq, 0, "rtl-snand", snand);
+++		if (ret)
+++			return dev_err_probe(dev, ret, "failed to request irq\n");
+++	}
+++
+++	if (quirks && quirks->init_timing) {
+++		ret = rtl_snand_init_timing(snand);
+++		if (ret)
+++			return ret;
+++	}
++ 
++-	ctrl->num_chipselect = 2;
+++	ctrl->num_chipselect = (quirks && quirks->is_rtl8197f) ? 1 : 2;
++ 	ctrl->mem_ops = &rtl_snand_mem_ops;
++ 	ctrl->bits_per_word_mask = SPI_BPW_MASK(8);
++-	ctrl->mode_bits = SPI_RX_DUAL | SPI_RX_QUAD | SPI_TX_DUAL | SPI_TX_QUAD;
+++	ctrl->mode_bits = (quirks && quirks->single_io) ?
+++			  0 : (SPI_RX_DUAL | SPI_RX_QUAD | SPI_TX_DUAL | SPI_TX_QUAD);
++ 	device_set_node(&ctrl->dev, dev_fwnode(dev));
++ 
++ 	return devm_spi_register_controller(dev, ctrl);
+diff --git a/target/linux/rtl819x/patches-6.18/742-spi-realtek-rtl-snand-shutdown-ecc.patch b/target/linux/rtl819x/patches-6.18/742-spi-realtek-rtl-snand-shutdown-ecc.patch
+new file mode 100644
+index 0000000..bfa3c43
+--- /dev/null
++++ b/target/linux/rtl819x/patches-6.18/742-spi-realtek-rtl-snand-shutdown-ecc.patch
+@@ -0,0 +1,90 @@
++--- a/drivers/spi/spi-realtek-rtl-snand.c	2026-12-13 20:04:08.691514611 +0530
+++++ b/drivers/spi/spi-realtek-rtl-snand.c	2026-12-14 08:43:07.828460613 +0530
++@@ -2,6 +2,7 @@
++ 
++ #include <linux/completion.h>
++ #include <linux/dma-mapping.h>
+++#include <linux/delay.h>
++ #include <linux/interrupt.h>
++ #include <linux/io.h>
++ #include <linux/mod_devicetable.h>
++@@ -667,6 +668,7 @@
++ 	snand = spi_controller_get_devdata(ctrl);
++ 	snand->dev = dev;
++ 	snand->quirks = quirks;
+++	platform_set_drvdata(pdev, snand);
++ 
++ 	base = devm_platform_ioremap_resource(pdev, 0);
++ 	if (IS_ERR(base))
++@@ -708,12 +710,71 @@
++ 	return devm_spi_register_controller(dev, ctrl);
++ }
++ 
+++static void rtl_snand_shutdown(struct platform_device *pdev)
+++{
+++	struct rtl_snand *snand = platform_get_drvdata(pdev);
+++	u8 st = 0, feat = 0;
+++	int i, ret;
+++	struct spi_mem_op op_sr = SPI_MEM_OP(
+++		SPI_MEM_OP_CMD(0x0F, 1),
+++		SPI_MEM_OP_ADDR(1, 0xC0, 1),
+++		SPI_MEM_OP_NO_DUMMY,
+++		SPI_MEM_OP_DATA_IN(1, &st, 1));
+++	struct spi_mem_op op_get_b0 = SPI_MEM_OP(
+++		SPI_MEM_OP_CMD(0x0F, 1),
+++		SPI_MEM_OP_ADDR(1, 0xB0, 1),
+++		SPI_MEM_OP_NO_DUMMY,
+++		SPI_MEM_OP_DATA_IN(1, &feat, 1));
+++
+++	if (!(snand && snand->quirks && snand->quirks->is_rtl8197f))
+++		return;
+++
+++	for (i = 0; i < 2000; i++) {
+++		ret = rtl_snand_xfer(snand, 0, &op_sr);
+++		if (ret) {
+++			dev_warn(snand->dev, "shutdown: GET_FEATURE 0xC0 failed (%d)\n", ret);
+++			return;
+++		}
+++		if (!(st & 0x01))
+++			break;
+++		udelay(100);
+++	}
+++	if (st & 0x01) {
+++		dev_warn(snand->dev, "shutdown: OIP timeout (0xC0=0x%02x)\n", st);
+++		return;
+++	}
+++
+++	ret = rtl_snand_xfer(snand, 0, &op_get_b0);
+++	if (ret) {
+++		dev_warn(snand->dev, "shutdown: GET_FEATURE 0xB0 failed (%d)\n", ret);
+++		return;
+++	}
+++	if (feat & 0xC0) {
+++		dev_warn(snand->dev, "shutdown: 0xB0=0x%02x has OTP/CFG bits set, skipping ECC restore\n",
+++			 feat);
+++		return;
+++	}
+++	if (!(feat & 0x10)) {
+++		u8 new_feat = feat | 0x10;
+++		struct spi_mem_op op_set_b0 = SPI_MEM_OP(
+++			SPI_MEM_OP_CMD(0x1F, 1),
+++			SPI_MEM_OP_ADDR(1, 0xB0, 1),
+++			SPI_MEM_OP_NO_DUMMY,
+++			SPI_MEM_OP_DATA_OUT(1, &new_feat, 1));
+++
+++		ret = rtl_snand_xfer(snand, 0, &op_set_b0);
+++		dev_info(snand->dev, "shutdown: restored 0xB0 ECC_EN 0x%02x->0x%02x (%d)\n",
+++			 feat, new_feat, ret);
+++	}
+++}
+++
++ static struct platform_driver rtl_snand_driver = {
++ 	.driver = {
++ 		.name = "realtek-rtl-snand",
++ 		.of_match_table = rtl_snand_match,
++ 	},
++ 	.probe = rtl_snand_probe,
+++	.shutdown = rtl_snand_shutdown,
++ };
++ module_platform_driver(rtl_snand_driver);
++ 

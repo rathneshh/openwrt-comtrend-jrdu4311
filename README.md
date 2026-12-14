@@ -1,0 +1,174 @@
+# OpenWrt for Comtrend JRDU4311 (Stage P2 Release)
+
+Mainline-oriented OpenWrt (Linux 6.18.41) port for the **Comtrend / Jio JRDU4311** 8-port Gigabit PoE switch (RTL8197FH SoC, 64 MiB DDR2, 128 MiB Macronix MX35LF1GE4AB SPI-NAND, RTL8370MB-CG external switch, TI MSP430 reverse-PoE controller).
+
+> **Safety Notice:** Installing custom firmware overwrites **Bank 2** (`kernel` at `0x03000000` and `ubi` at `0x04000000..0x05000000`), leaving **Stock Bank 1** (`0x00000000..0x02800000`) and all factory bootloader/calibration partitions **read-only and untouched**. Always back up all NAND partitions off-device before changing flash or bootloader configuration.
+
+---
+
+## Hardware & Verified Features (Stage P2)
+
+- **SoC / Memory / Serial**: Realtek RTL8197FH (`mipsel_24kc`), 64 MiB DDR2, UART0 (`38400 8N1`).
+- **Networking (DSA)**: `eth0` conduit to RTL8370MB-CG (`0x6368`) external port 9 (`rtl8_4t` trailer tagging, RGMII, RLDP disabled) exposing `lan1`..`lan8` in `br-lan` (`192.168.10.1/24`, STP `forward_delay=4`), static MAC `02:4a:52:44:55:01`, `ethtool`, `iperf3`.
+- **Storage & Sysupgrade**: RTL8197F `spi-mem` PIO controller + mainline `spi-nand` (Macronix on-die 4-bit ECC) with **13/15 MTD partitions `read-only;`** — only `kernel` (`mtd7`, `cr6c`) and `ubi` (`mtd9`, 16 MiB SquashFS `ubiblock0_0` + UBIFS overlay) are writable. Warm reboot restores `0xB0[4]` (`ECC_EN=1`) on shutdown and ensures WDT `CDBR` is non-zero.
+- **LEDs**:
+  - System LEDs: `green:status` (`GPIOE[5]`) and `red:status` (`GPIOF[1]`) wired to OpenWrt `diag.sh` aliases.
+  - Front Port LEDs (`green:lan-1`..`green:lan-8`): `link`-only `netdev` trigger across all 8 front sockets (`1..8`).
+- **PoE Telemetry (Read-Only)**:
+  - Bit-banged `i2c-gpio` (`i2c-poe`, open-drain `GPIOE[1]`/`GPIOE[2]`, `10 us` delay) to MSP430 (`0x48`).
+  - `/usr/bin/jrdu-poe-ro`: strict 30-opcode v1 read-only whitelist (`0xB2 == 0xBB82` pre-check, `flock` serialization via `/var/lock/jrdu-poe-ro.lock`, `--json` schema v1, `status` & `all`).
+  - LuCI `Status -> Power / PoE` (`luci-app-jrdu-poe` + `jrdu.poe` `rpcd` plugin): manual-refresh read-only telemetry tables for MCU status and Reverse-PoE Input Sockets 1–7.
+
+## Known Limitations & Safety Warnings
+
+- **Socket 8 (48 V PoE-Out) is always-on**: There is no MCU telemetry or software power switch for Socket 8; do not connect non-PoE hardware to Socket 8 expecting software shutoff.
+- **Socket 1–6 channel mapping**: `P6` -> `Socket 7` and `0xB1 = 0x06` are hardware-verified; `P0..P5` -> `Socket 1..6` mapping is inferred from sequential channel order.
+- **No physical reset button**: `GPIOA[0]` shares `SPI_NAND_CK` and no reset switch is populated on the PCB; no reset button handler is registered.
+- **Hardware watchdog deferred**: SoC WDT runtime driver is deferred to Stage W1 (`reboot` uses WDT reset directly).
+- **Port LED mode**: Configured as `link`-only (`rtl8365mb` `.get_stats64` refreshes every 3 s).
+
+---
+
+## Building from Source
+
+### 1. Pinned Upstream Revisions
+
+| Component | Repository | Commit |
+|---|---|---|
+| OpenWrt | `https://github.com/openwrt/openwrt.git` | `82e2e4f492d58b5b6afaf5b55d8286c58da9c224` |
+| RTL8197F Base Overlay | `https://github.com/rastral-null/openwrt-ts7022.git` | `04eda804c5a7e84dae79017207c92f544c84e58d` |
+| `packages` feed | `https://git.openwrt.org/feed/packages.git` | `9bb7c9d0fba9cc8b4b04668a77e145510e346bf7` |
+| `luci` feed | `https://git.openwrt.org/project/luci.git` | `1c70b2b3d0185c394c3ac23de3086c8476e41b87` |
+
+### 2. Apply Patches & Build
+
+```sh
+git clone https://github.com/openwrt/openwrt.git openwrt-jrdu4311
+git -C openwrt-jrdu4311 checkout 82e2e4f492d58b5b6afaf5b55d8286c58da9c224
+
+git clone https://github.com/rastral-null/openwrt-ts7022.git openwrt-ts7022
+git -C openwrt-ts7022 checkout 04eda804c5a7e84dae79017207c92f544c84e58d
+
+# Update ONLY packages and luci feeds to the pinned commits, then install iperf3 and luci:
+#   ./scripts/feeds update packages luci
+#   ./scripts/feeds install iperf3 luci luci-base luci-mod-admin-full luci-theme-bootstrap uhttpd rpcd
+
+./tools/apply-patches.sh openwrt-jrdu4311 openwrt-ts7022
+cp config/jrdu4311.diffconfig openwrt-jrdu4311/.config
+make -C openwrt-jrdu4311 defconfig
+make -C openwrt-jrdu4311 -j"$(nproc)"
+```
+
+Optionally run the `jrdu-poe-ro` host unit test (`0` failures required):
+
+```sh
+gcc -O2 -Wall -Wextra -Werror -Iopenwrt-jrdu4311 tools/host_poe_ro_test.c -o /tmp/host_poe_ro_test
+/tmp/host_poe_ro_test && rm -f /tmp/host_poe_ro_test
+```
+
+### Stage P2 Reference Image Checksums
+
+- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin`: `4,974,288` B (`0x004be6d0`), SHA-256 `b83ad501fb1d62812667b0f9f38c96c188ee5150bb200423505683e7c5527090`
+- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin`: `5,222,668` B (`0x004fb10c`), SHA-256 `6aaa78513340ccea554fcb66e795723edc6049c8affc74f6eb5ca97a29754758`
+- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c`: `2,182,114` B (`0x00214be2`), SHA-256 `7cddcca4449e58b7b1c74f349c04e63f8c5dede207777361aa2afbcd811bd31a`
+
+Verify any `.cr6c` file with:
+
+```sh
+./tools/mkcr6c.py verify openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c
+```
+
+---
+
+## Fresh Install from a Factory Unit (Guided `jrdu-install.sh`)
+
+Keep UART (`38400 8N1`) attached throughout initial installation. Connect your PC to a front port on `192.168.1.x` (during `<RealTek>` TFTP) and `192.168.10.2/24` (under OpenWrt).
+
+### Step 1: Stock Bank 0 Backup & `CFG` Prep
+
+1. Copy `tools/jrdu-install.sh` to `/tmp/jrdu-install.sh` on Stock Bank 0 (note stock BusyBox has no `scp` server; pipe over `ssh` stdin `cat > /tmp/jrdu-install.sh`).
+2. Run backup and pre-flight check:
+
+```sh
+chmod +x /tmp/jrdu-install.sh
+/tmp/jrdu-install.sh stock-check
+/tmp/jrdu-install.sh stock-backup /tmp/jrdu-backup
+```
+
+3. Copy `/tmp/jrdu-backup/*` off the switch to your PC and verify checksums.
+4. Prepare `CFG` (keeps `bootbank=0` until OpenWrt is flashed, stops `timelycheck`, sets `bootrstop=1`, `bootcnt=0`, `bootmaxcnt=255`, `is_fw_dual_image=0`):
+
+```sh
+/tmp/jrdu-install.sh stock-stage-prep --backup-confirmed --yes
+reboot
+```
+
+> **Note on `bootmaxcnt=255` & `is_fw_dual_image=0`:** `boot2` increments `bootcnt` on every boot and wraps `255 -> 0`. With `(bootmode=0, is_fw_dual_image=0)` Bank 2 never triggers a 32 MiB overwrite of Bank 1, so OpenWrt keeps `stock-cfg` (`mtd11`) permanently `read-only;`.
+
+### Step 2: RAM-Boot OpenWrt Installer & Flash Bank 2
+
+1. Hold `ESC` on UART at boot to enter the `<RealTek>` prompt, then run:
+
+```text
+AUTOBURN 0
+LOADADDR 82000000
+```
+
+2. From your PC, TFTP `initramfs-kernel.bin` (binary mode) to `192.168.1.6`.
+3. Boot the RAM image (`board_init` automatically quiesces active bootloader NIC DMA):
+
+```text
+J 82000000
+```
+
+4. Transfer `tools/jrdu-install.sh` and `sysupgrade.bin` to `/tmp/` on OpenWrt (`192.168.10.1`), then run:
+
+```sh
+chmod +x /tmp/jrdu-install.sh
+/tmp/jrdu-install.sh check
+/tmp/jrdu-install.sh install --yes /tmp/openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin
+```
+
+`jrdu-install.sh install` verifies `13/15` RO partitions, `mtd8ro` (`stock-rootfs2-stub` `hsqs` `sum16==0`), and `CFG` safety (`maxcnt=0xff, dual=0x00`), then runs `sysupgrade -n` (flashes `ubi` `mtd9` first, `cr6c` `kernel` `mtd7` last with read-back SHA-256 verification).
+
+### Step 3: Activate Bank 2 from Stock Bank 0
+
+Because `bootbank` stayed `0`, the warm reboot returns safely to Stock Bank 0. Copy `tools/jrdu-install.sh` to `/tmp/jrdu-install.sh` once more and activate Bank 2:
+
+```sh
+chmod +x /tmp/jrdu-install.sh
+/tmp/jrdu-install.sh stock-activate-bank2 --yes
+reboot
+```
+
+The device now boots OpenWrt cleanly from Bank 2 (`http://192.168.10.1`, `Status -> Power / PoE`).
+
+---
+
+## Subsequent Upgrades
+
+Upgrade from OpenWrt using standard `sysupgrade` (or LuCI `System -> Backup / Flash Firmware`):
+
+```sh
+sysupgrade -T /tmp/sysupgrade.bin
+sysupgrade /tmp/sysupgrade.bin
+```
+
+`platform.sh` enforces `kernel` (`mtd7`) bad-block == `0`, `stock-rootfs2-stub` (`mtd8ro`) `sum16 == 0`, UBI-first / kernel-last ordering, read-back SHA-256 verification, and safe halt on write failure without rebooting.
+
+---
+
+## Recovery
+
+- **Boot RAM OpenWrt from `<RealTek>`**: hold `ESC` at boot -> `AUTOBURN 0` -> `LOADADDR 82000000` -> TFTP `initramfs-kernel.bin` to `192.168.1.6` -> `J 82000000`.
+- **Temporarily boot Stock Bank 1 from `<RealTek>` (read-only flash read to RAM)**:
+
+```text
+NANDR 800010 a0a00000 1a900a
+EW B8010028 0
+EW B8010000 0
+EW B801002C FFFFFFFF
+J 80a00000
+```
+
+Answer `y` when `NANDR` prompts. From Stock Bank 1 you can run `boot-cfg set_bank 0 && boot-cfg set_cnt 0 && reboot` to revert permanently to Stock Bank 0.

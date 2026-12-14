@@ -1,0 +1,587 @@
+Subject: [PATCH 1/6] rtl819x: add Comtrend JRDU4311 DTS, pinmux, WDT guard, and kernel config
+---
+diff --git a/target/linux/rtl819x/dts/rtl8197f_comtrend_jrdu4311.dts b/target/linux/rtl819x/dts/rtl8197f_comtrend_jrdu4311.dts
+new file mode 100644
+index 0000000..a3dc985
+--- /dev/null
++++ b/target/linux/rtl819x/dts/rtl8197f_comtrend_jrdu4311.dts
+@@ -0,0 +1,383 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Comtrend / Jio JRDU4311 (RMDU) - Realtek RTL8197FH + RTL8370MB
++ *
++ * Minimal Stage 2 bring-up skeleton (no Wi-Fi, no PCIe, no flash writes).
++ * Hardware verified / derived from stock flash dump & live /proc/mtd:
++ *   SoC     : RTL8197FH (chip ID 0x81970001), MIPS 24Kc LE
++ *   DRAM    : 64 MiB DDR2 (0x0..0x4000000)
++ *   UART    : ttyS0 @ 0x18147000, 38400 8N1 (ns1650a, 100 MHz clock)
++ *   Flash   : Macronix MX35LF1GE4AB 128 MiB SPI-NAND @ 0x1801A400 (Stage 3)
++ *   Switch  : RTL8370MB (chip ID 0x6368), RGMII on EXT_PORT1 (port 9)
++ *   PoE MCU : TI MSP430 @ I2C 0x48 (bit-banged GPIOE[1]=SCL, GPIOE[2]=SDA)
++ */
++
++/dts-v1/;
++
++#include "RTL8197FVG.dtsi"
++
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++
++/ {
++	compatible = "comtrend,jrdu4311", "realtek,rtl8197f-soc";
++	model = "Comtrend JRDU4311";
++
++	memory {
++		device_type = "memory";
++		reg = <0x0 0x4000000>;
++	};
++
++	chosen {
++		bootargs = "console=ttyS0,38400 ubi.mtd=ubi ubi.block=0,rootfs root=/dev/ubiblock0_0 rootfstype=squashfs rootwait";
++	};
++
++	aliases {
++		led-boot = &led_green;
++		led-failsafe = &led_red;
++		led-running = &led_green;
++		led-upgrade = &led_red;
++	};
++
++	leds {
++		compatible = "gpio-leds";
++
++		led_green: status {
++			label = "green:status";
++			gpios = <&gpio1 5 GPIO_ACTIVE_HIGH>;
++			default-state = "on";
++		};
++
++		led_red: fault {
++			label = "red:status";
++			gpios = <&gpio1 9 GPIO_ACTIVE_HIGH>;
++			default-state = "off";
++		};
++	};
++
++	/*
++	 * PoE MCU I2C bit-bang bus (7-bit 0x48, TI MSP430).
++	 * Omit *-open-drain so i2c-gpio enforces GPIOD_OUT_HIGH_OPEN_DRAIN.
++	 * No child nodes: kernel never probes 0x48; /usr/bin/jrdu-poe-ro
++	 * issues explicit STOP -> 50 ms -> START reads on demand.
++	 */
++	i2c-poe {
++		compatible = "i2c-gpio";
++		sda-gpios = <&gpio1 2 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&gpio1 1 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <10>;
++		i2c-gpio,timeout-ms = <100>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++	};
++
++	/*
++	 * RTL8370MB (0x6368) switch — Step 3.2b DSA (ports 0..7 -> lan1..lan8,
++	 * EXT2 port 9 -> CPU RGMII-txid 1000FD pause, rtl8_4t trailer):
++	 *   MDC  = GPIOH[0] (gpio1 24, SoC pin 28, pull-up)
++	 *   MDIO = GPIOG[7] (gpio1 23, SoC pin 43, pull-up)
++	 *   nRST = GPIOH[5] (gpio1 29, SoC pin 44, ~33 ohm to RTL8370MB pin 133)
++	 *   NOTE: port@0..port@7 labeled lan1..lan8 sequentially pending plug-map verification.
++	 */
++	switch {
++		compatible = "realtek,rtl8365mb";
++		mdc-gpios = <&gpio1 24 GPIO_ACTIVE_HIGH>;
++		mdio-gpios = <&gpio1 23 GPIO_ACTIVE_HIGH>;
++		reset-gpios = <&gpio1 29 GPIO_ACTIVE_LOW>;
++
++		mdio {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			phy0: phy@0 {
++				reg = <0>;
++			};
++
++			phy1: phy@1 {
++				reg = <1>;
++			};
++
++			phy2: phy@2 {
++				reg = <2>;
++			};
++
++			phy3: phy@3 {
++				reg = <3>;
++			};
++
++			phy4: phy@4 {
++				reg = <4>;
++			};
++
++			phy5: phy@5 {
++				reg = <5>;
++			};
++
++			phy6: phy@6 {
++				reg = <6>;
++			};
++
++			phy7: phy@7 {
++				reg = <7>;
++			};
++		};
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++				label = "lan1";
++				phy-handle = <&phy0>;
++			};
++
++			port@1 {
++				reg = <1>;
++				label = "lan2";
++				phy-handle = <&phy1>;
++			};
++
++			port@2 {
++				reg = <2>;
++				label = "lan3";
++				phy-handle = <&phy2>;
++			};
++
++			port@3 {
++				reg = <3>;
++				label = "lan4";
++				phy-handle = <&phy3>;
++			};
++
++			port@4 {
++				reg = <4>;
++				label = "lan5";
++				phy-handle = <&phy4>;
++			};
++
++			port@5 {
++				reg = <5>;
++				label = "lan6";
++				phy-handle = <&phy5>;
++			};
++
++			port@6 {
++				reg = <6>;
++				label = "lan7";
++				phy-handle = <&phy6>;
++			};
++
++			port@7 {
++				reg = <7>;
++				label = "lan8";
++				phy-handle = <&phy7>;
++			};
++
++			port@9 {
++				reg = <9>;
++				label = "cpu";
++				ethernet = <&ethernet>;
++				dsa-tag-protocol = "rtl8_4t";
++				phy-mode = "rgmii-txid";
++				tx-internal-delay-ps = <2000>;
++				rx-internal-delay-ps = <0>;
++
++				fixed-link {
++					speed = <1000>;
++					full-duplex;
++					pause;
++					asym-pause;
++				};
++			};
++		};
++	};
++};
++
++/*
++ * Dual 32-pin Realtek GPIO controllers (realtek,rtl8197f-gpio):
++ *   gpio0 (0x18003500): ports A..D (offsets 0..31)
++ *   gpio1 (0x1800351C): ports E..H (offsets 0..31, global 32..63)
++ *
++ * JRDU4311 gpio1 pins (E=0..7, F=8..15, G=16..23, H=24..31):
++ *   <&gpio1 1>  = GPIOE[1] : PoE MCU I2C SCL
++ *   <&gpio1 2>  = GPIOE[2] : PoE MCU I2C SDA
++ *   <&gpio1 22> = GPIOG[6] : PoE MCU /RST (MSP430 reset)
++ *   <&gpio1 23> = GPIOG[7] : RTL8370MB SMI SDA (SoC pin 43, pull-up)
++ *   <&gpio1 24> = GPIOH[0] : RTL8370MB SMI SCK (SoC pin 28, pull-up)
++ *   <&gpio1 25> = GPIOH[1] : PoE MCU TEST (MSP430 BSL entry)
++ *   <&gpio1 29> = GPIOH[5] : RTL8370MB nRESET (SoC pin 44, ~33 ohm to pin 133)
++ *   (GPIOH[2], SoC pin 42 measured OL to pin 133; function unknown, left alone.)
++ */
++&gpio0 {
++	status = "okay";
++};
++
++&gpio1 {
++	status = "okay";
++
++	/*
++	 * PoE MCU /RST (GPIOG[6], gpio1 pin 22, global _g6 = 0x16 @ 0x804d17dc):
++	 * Bootloader drives LOW at mtd4.bin 0xa000d0d4..0xa000d114 ("Set bootloader
++	 * GPIOG_6 output Low!"). Vendor gpioInit (0x801ee074) pulses LOW 10 ms then
++	 * sets output HIGH via setGpio_locked(_g6, 1), and init_proc_files_EVT3
++	 * (0x801ecfa0) preserves output direction for _EVT3=0x1c3a. Replicate
++	 * steady-state HIGH so MSP430 runs normally and PoE power stays up.
++	 */
++	poe-mcu-nrst-hog {
++		gpio-hog;
++		gpios = <22 GPIO_ACTIVE_HIGH>;
++		output-high;
++		line-name = "poe-mcu-nrst";
++	};
++
++	/*
++	 * PoE MCU TEST (GPIOH[1], gpio1 pin 25, global _h1 = 0x19 @ 0x804d17e0):
++	 * Bootloader drives LOW at mtd4.bin 0xa000d11c..0xa000d160 ("Set bootloader
++	 * GPIOH_1 output Low!"). Vendor gpioInit (0x801ee074) sets output via
++	 * setGpioDir_locked(_h1, 1) and leaves it LOW outside Host_BSL_entry_sequence
++	 * (0x801f07e4). Keep LOW so MSP430 cannot accidentally enter BSL mode.
++	 */
++	poe-mcu-test-hog {
++		gpio-hog;
++		gpios = <25 GPIO_ACTIVE_HIGH>;
++		output-low;
++		line-name = "poe-mcu-test";
++	};
++};
++
++/* No SPI-NOR on JRDU4311; SPI-NAND uses 0x1801A400 (to be added in Stage 3). */
++&spi0 {
++	status = "disabled";
++};
++
++/* No PCIe / Wi-Fi on JRDU4311. */
++&pcie0 {
++	status = "disabled";
++};
++
++/* Internal SoC MAC/switch acting as DSA conduit eth0 (fixed LAA MAC). */
++&ethernet {
++	status = "okay";
++	local-mac-address = [02 4a 52 44 55 01];
++};
++
++/*
++ * Writable-NAND Stage S1: Generic spi-mem (realtek,rtl8197f-snand, PIO-only,
++ * 1S-1S-1S) + mainline spi-nand (Macronix MX35LF1GE4AB, on-die ECC).
++ *
++ * Stage S3a: 14 of 15 partitions remain strictly read-only (including "kernel" at
++ * 0x3000000); ONLY "ubi" (0x4000000..0x5000000) is read-write.
++ * Note: stock-boot-lo (0x0..0x100000) uses Realtek 6-bit HW BCH; do NOT read
++ * it with on-die ECC enabled.
++ */
++/ {
++	spinand: nand@1801a400 {
++		compatible = "realtek,rtl8197f-snand";
++		reg = <0x1801a400 0x48>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		flash@0 {
++			compatible = "spi-nand";
++			reg = <0>;
++			spi-max-frequency = <50000000>;
++			spi-rx-bus-width = <1>;
++			spi-tx-bus-width = <1>;
++
++			partitions {
++				compatible = "fixed-partitions";
++				#address-cells = <1>;
++				#size-cells = <1>;
++
++				partition@0 {
++					label = "stock-boot-lo";
++					reg = <0x00000000 0x00100000>;
++					read-only;
++				};
++
++				partition@100000 {
++					label = "stock-boot-hi";
++					reg = <0x00100000 0x00400000>;
++					read-only;
++				};
++
++				partition@500000 {
++					label = "stock-setting";
++					reg = <0x00500000 0x00300000>;
++					read-only;
++				};
++
++				partition@800000 {
++					label = "stock-linux1";
++					reg = <0x00800000 0x00600000>;
++					read-only;
++				};
++
++				partition@e00000 {
++					label = "stock-rootfs1";
++					reg = <0x00e00000 0x01a00000>;
++					read-only;
++				};
++
++				partition@2800000 {
++					label = "stock-boot2";
++					reg = <0x02800000 0x00500000>;
++					read-only;
++				};
++
++				partition@2d00000 {
++					label = "stock-setting2";
++					reg = <0x02d00000 0x00300000>;
++					read-only;
++				};
++
++				partition@3000000 {
++					label = "kernel";
++					reg = <0x03000000 0x00600000>;
++				};
++
++				partition@3600000 {
++					label = "stock-rootfs2-stub";
++					reg = <0x03600000 0x00a00000>;
++					read-only;
++				};
++
++				partition@4000000 {
++					label = "ubi";
++					reg = <0x04000000 0x01000000>;
++				};
++
++				partition@5000000 {
++					label = "stock-data";
++					reg = <0x05000000 0x00800000>;
++					read-only;
++				};
++
++				partition@5800000 {
++					label = "stock-cfg";
++					reg = <0x05800000 0x00100000>;
++					read-only;
++				};
++
++				partition@5900000 {
++					label = "stock-fw-backup";
++					reg = <0x05900000 0x01000000>;
++					read-only;
++				};
++
++				partition@6900000 {
++					label = "stock-mp-data";
++					reg = <0x06900000 0x00100000>;
++					read-only;
++				};
++
++				partition@6a00000 {
++					label = "unalloc-hi";
++					reg = <0x06a00000 0x00fa0000>;
++					read-only;
++				};
++			};
++		};
++	};
++};
+diff --git a/target/linux/rtl819x/dts/rtl8197f_comtrend_jrdu4311_installer.dts b/target/linux/rtl819x/dts/rtl8197f_comtrend_jrdu4311_installer.dts
+new file mode 100644
+index 0000000..f916430
+--- /dev/null
++++ b/target/linux/rtl819x/dts/rtl8197f_comtrend_jrdu4311_installer.dts
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Comtrend / Jio JRDU4311 (RMDU) — RAM-boot initramfs installer DTB
++ * Keeps ubi unattached at boot so ubiformat / flash tools can format mtd "ubi" cleanly.
++ */
++/dts-v1/;
++
++#include "rtl8197f_comtrend_jrdu4311.dts"
++
++/ {
++	chosen {
++		bootargs = "console=ttyS0,38400";
++	};
++};
+diff --git a/target/linux/rtl819x/files-6.18/arch/mips/realtek/setup.c b/target/linux/rtl819x/files-6.18/arch/mips/realtek/setup.c
+index 3c5ec0f..245a9e9 100644
+--- a/target/linux/rtl819x/files-6.18/arch/mips/realtek/setup.c
++++ b/target/linux/rtl819x/files-6.18/arch/mips/realtek/setup.c
+@@ -1,6 +1,7 @@
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/memblock.h>
++#include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/of_address.h>
+ #include <linux/of_fdt.h>
+@@ -20,6 +21,7 @@
+ 
+ #include <asm/mach-realtek/realtek_mem.h>
+ 
++#define REALTEK_WATCHDOG_CDBR_REG	0x3118
+ #define REALTEK_WATCHDOG_TIMER_REG	0x311C
+ 
+ const char *get_system_type(void)
+@@ -54,6 +56,10 @@ static void realtek_machine_restart(char *command)
+ 	/* Disable all interrupts */
+ 	local_irq_disable();
+ 
++	/* Ensure watchdog clock divider is enabled before triggering WDT reset */
++	if (sr_r32(REALTEK_WATCHDOG_CDBR_REG) == 0)
++		sr_w32(0x000e0000, REALTEK_WATCHDOG_CDBR_REG);
++
+ 	/* Use watchdog to reset the system */
+ 	sr_w32(0x00, REALTEK_WATCHDOG_TIMER_REG);
+ 
+@@ -195,13 +201,31 @@ static int __init rtl_nastroit_vyvody(void)
+ 	 * Ни вендорский код, ни стоковое ядро его не трогают, а загрузчик
+ 	 * настраивает прямо перед инициализацией SMI. Похоже, именно он
+ 	 * отдаёт выводы 55 и 56 под GPIO. Пишем то же самое. */
+-	REG32(RTL_PIN_MUX_0834) = (REG32(RTL_PIN_MUX_0834) & 0xF00FFFFF) | 0x03300000;
++	if (of_machine_is_compatible("comtrend,jrdu4311")) {
++		/* RMW nibbles only (RTL8197FH.pdf p. 146 REG_PINMUX_13):
++		 * [31:28]=3 GPIOG[6], [27:24]=3 GPIOG[7], [23:20]=3 GPIOH[0], [19:16]=2 GPIOH[1] */
++		REG32(RTL_PIN_MUX_0834) = (REG32(RTL_PIN_MUX_0834) & 0x0000FFFF) | 0x33320000;
++	} else {
++		REG32(RTL_PIN_MUX_0834) = (REG32(RTL_PIN_MUX_0834) & 0xF00FFFFF) | 0x03300000;
++	}
+ 
+ 	/* RX23302: 2.4G LED pin E1 -> GPIO function. SDK rtl819x_gpio_mux():
+ 	 * BSP_GPIO_PIN_E1 -> BSP_PIN_MUX_SEL17 (0xB8000844), mask 0xf<<28,
+ 	 * value 0x1<<28. Without this E1 is not writable as GPIO and the
+ 	 * wifi2.4 gpio-led stays dark (stock drives it via leds-gpio/netdev). */
+-	REG32(0xB8000844) = (REG32(0xB8000844) & 0x0FFFFFFF) | 0x10000000;
++	if (of_machine_is_compatible("comtrend,jrdu4311")) {
++		/* RMW nibbles only (RTL8197FH.pdf rendered p. 151 REG_PINMUX_17):
++		 * [31:28]=1 GPIOE[1] (PoE I2C SCL), [27:24]=1 GPIOE[2] (PoE I2C SDA),
++		 * [15:12]=1 GPIOE[5] (System green LED_G) */
++		REG32(0xB8000844) = (REG32(0xB8000844) & 0x00FF0FFF) | 0x11001000;
++		/* RMW [31:28]=2 GPIOF[1] (System red LED_R, rendered p. 152 REG_PINMUX_18) */
++		REG32(0xB8000848) = (REG32(0xB8000848) & 0x0FFFFFFF) | 0x20000000;
++		/* RMW [3:0]=1 GPIOH[5] (RTL8370MB nRESET, pin 133 -> SoC pin 44);
++		 * leave 0xB8000838 (GPIOH[2], pin 42) untouched. */
++		REG32(0xB8000820) = (REG32(0xB8000820) & 0xFFFFFFF0) | 0x00000001;
++	} else {
++		REG32(0xB8000844) = (REG32(0xB8000844) & 0x0FFFFFFF) | 0x10000000;
++	}
+ 
+ 	pr_info("realtek: pin mux after 0800=%08x 0804=%08x 0808=%08x 0834=%08x\n",
+ 		REG32(RTL_PIN_MUX_0800), REG32(RTL_PIN_MUX_0804),
+diff --git a/target/linux/rtl819x/rtl8197f/config-6.18 b/target/linux/rtl819x/rtl8197f/config-6.18
+index dc6af7e..05addff 100644
+--- a/target/linux/rtl819x/rtl8197f/config-6.18
++++ b/target/linux/rtl819x/rtl8197f/config-6.18
+@@ -199,13 +199,11 @@ CONFIG_SLHC=m
+ # CONFIG_SOC_RTL8196E is not set
+ # CONFIG_SOC_RTL8197D is not set
+ CONFIG_SOC_RTL8197F=y
+-CONFIG_SPI=y
+ CONFIG_SPI_MASTER=y
+ CONFIG_SPI_MEM=y
+ # CONFIG_SPI_REALTEK is not set
+ CONFIG_SPI_SHEIPA=y
+ # CONFIG_SWAP is not set
+-CONFIG_SWCONFIG=y
+ CONFIG_SWCONFIG_LEDS=y
+ CONFIG_SWPHY=y
+ CONFIG_SYSCTL_EXCEPTION_TRACE=y
+@@ -222,19 +220,15 @@ CONFIG_TIMER_OF=y
+ CONFIG_TIMER_PROBE=y
+ CONFIG_TINY_SRCU=y
+ CONFIG_USE_OF=y
+-CONFIG_NET_RTL819X=y
+ # CONFIG_NET_DSA is not set
+ CONFIG_REALTEK_PHY=y
+ CONFIG_REGMAP=y
+ CONFIG_PHYLINK=y
+-CONFIG_RTL8366_SMI=y
+-CONFIG_RTL8367B_PHY=y
+ CONFIG_RTL8366_SMI_DEBUG_FS=y
+ # Радио для первого теста выключено: драйвер rtl8192fe добавляет заметный
+ # кусок к ядру, а раздел kernel у TS-7022 всего 0x240000 (на 0x90000 меньше,
+ # чем у RX23302). Сначала проверяем загрузку и проводную часть, потом
+ # вернём драйвер — лучше модулем или с уменьшенным ядром.
+-CONFIG_RTL8192FE_RX23302=m
+ # CONFIG_WLAN_HAL is not set
+ # CONFIG_WLAN_HAL_88XX is not set
+ # CONFIG_WLAN_MACHAL_API is not set
+@@ -247,3 +241,59 @@ CONFIG_WIRELESS_EXT=y
+ CONFIG_WEXT_CORE=y
+ CONFIG_WEXT_PRIV=y
+ CONFIG_WEXT_PROC=y
++# Stage 3 / Writable-NAND S3a: UBI + ubiblock + UBIFS + SquashFS, no auto-attach
++CONFIG_MTD=y
++CONFIG_MTD_OF_PARTS=y
++# CONFIG_MTD_PARTITIONED_MASTER is not set
++# CONFIG_MTD_BLKDEVS is not set
++# CONFIG_MTD_BLOCK is not set
++# CONFIG_MTD_BLOCK_RO is not set
++# CONFIG_MTD_CFI is not set
++# CONFIG_MTD_SPI_NOR is not set
++CONFIG_MTD_NAND_CORE=y
++# CONFIG_MTD_RAW_NAND is not set
++CONFIG_MTD_SPI_NAND=y
++# CONFIG_MTD_ROOTFS_ROOT_DEV is not set
++# CONFIG_MTD_SPLIT_FIRMWARE is not set
++# CONFIG_MTD_SPLIT_SQUASHFS_ROOT is not set
++# CONFIG_MTD_RTL8197F_SPINAND_RO is not set
++# CONFIG_MTD_RTL8197F_SPINAND_RO_STAGE_A1 is not set
++CONFIG_MTD_UBI=y
++CONFIG_MTD_UBI_WL_THRESHOLD=4096
++CONFIG_MTD_UBI_BEB_LIMIT=20
++# CONFIG_MTD_UBI_FASTMAP is not set
++# CONFIG_MTD_UBI_GLUEBI is not set
++CONFIG_MTD_UBI_BLOCK=y
++# CONFIG_MTD_UBI_FAULT_INJECTION is not set
++# CONFIG_MTD_UBI_NVMEM is not set
++# CONFIG_JFFS2_FS is not set
++CONFIG_UBIFS_FS=y
++CONFIG_SQUASHFS=y
++CONFIG_SPI=y
++CONFIG_SPI_MASTER=y
++CONFIG_SPI_MEM=y
++CONFIG_SPI_REALTEK_SNAND=y
++# CONFIG_SPI_REALTEK is not set
++# CONFIG_SPI_SHEIPA is not set
++# CONFIG_SWCONFIG is not set
++# CONFIG_SWCONFIG_LEDS is not set
++CONFIG_NET_RTL819X=y
++# CONFIG_RTL8366_SMI is not set
++# CONFIG_RTL8367B_PHY is not set
++# CONFIG_RTL8192FE_RX23302 is not set
++# Step 3.2b DSA: RTL8370MB + 8-byte Realtek tag (Stage A2 RO SPI-NAND kept intact)
++CONFIG_NET_DSA=y
++CONFIG_NET_DSA_TAG_RTL8_4=y
++CONFIG_NET_DSA_REALTEK=y
++CONFIG_NET_DSA_REALTEK_SMI=y
++CONFIG_NET_DSA_REALTEK_RTL8365MB=y
++CONFIG_NET_DSA_REALTEK_RTL8365MB_LEDS=y
++# CONFIG_NET_DSA_REALTEK_MDIO is not set
++# CONFIG_NET_DSA_REALTEK_RTL8366RB is not set
++# Stage P1: mainline i2c-gpio (PoE MCU RO) + gpio-leds built-in
++CONFIG_I2C=y
++CONFIG_I2C_BOARDINFO=y
++CONFIG_I2C_CHARDEV=y
++CONFIG_I2C_ALGOBIT=y
++CONFIG_I2C_GPIO=y
++CONFIG_LEDS_GPIO=y
+diff --git a/target/linux/rtl819x/rtl8197f/target.mk b/target/linux/rtl819x/rtl8197f/target.mk
+index 0bb12a7..3c1a9e0 100644
+--- a/target/linux/rtl819x/rtl8197f/target.mk
++++ b/target/linux/rtl819x/rtl8197f/target.mk
+@@ -6,7 +6,7 @@
+ 
+ SUBTARGET:=rtl8197f
+ BOARDNAME:=RTL8197F based boards
+-FEATURES+=small_flash
++FEATURES+=small_flash nand
+ CPU_TYPE:=24kc
+ 
+ define Target/Description

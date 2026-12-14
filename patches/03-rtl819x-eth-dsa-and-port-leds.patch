@@ -1,0 +1,885 @@
+Subject: [PATCH 3/6] rtl819x: add Ethernet conduit fixes, RTL8370MB DSA, and 8-port LEDs
+---
+diff --git a/target/linux/rtl819x/files-6.18/drivers/net/ethernet/rtl819x_eth.c b/target/linux/rtl819x/files-6.18/drivers/net/ethernet/rtl819x_eth.c
+index eafda70..b68b73b 100644
+--- a/target/linux/rtl819x/files-6.18/drivers/net/ethernet/rtl819x_eth.c
++++ b/target/linux/rtl819x/files-6.18/drivers/net/ethernet/rtl819x_eth.c
+@@ -16,12 +16,14 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/etherdevice.h>
+ #include <linux/if_vlan.h>
+ #include <linux/interrupt.h>
+ #include <linux/ipv6.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/netdevice.h>
+ #include <linux/of.h>
+ #include <linux/of_mdio.h>
+@@ -55,6 +57,10 @@ static void rtl819x_tx_reclaim(struct rtl819x_eth *eth, unsigned int r,
+ #define RTL_WAN_VID		8
+ /* режим роутера, см. rtl819x_tx_gnezda() */
+ static bool rtl819x_router;
++static bool rtl819x_reg_dump;
++module_param_named(reg_dump, rtl819x_reg_dump, bool, 0644);
++MODULE_PARM_DESC(reg_dump, "Dump SWREG/NICREG register blocks on open (default 0)");
++static DEFINE_MUTEX(rtl819x_sw_lock);
+ #define RTL_WAN_GNEZDO		0	/* порт 8367 синего гнезда WAN */
+ static void rtl819x_fdb_learn(const u8 *mac, unsigned int port);
+ 
+@@ -397,9 +403,12 @@ static int rtl819x_rings_init(struct rtl819x_eth *eth)
+ 	 * включённым вместе с нулевым: без этого конечный автомат передачи
+ 	 * работает неправильно (rtl865x_asicL2.c:7670).
+ 	 */
+-	rtl819x_m32(eth, RTL819X_TX_RING3_EN | RTL819X_TX_RING2_EN,
+-		    RTL819X_TX_RING0_EN | RTL819X_TX_RING1_EN,
+-		    RTL819X_TXRINGCR);
++	if (of_machine_is_compatible("comtrend,jrdu4311"))
++		rtl819x_w32(eth, 0x80090F13, RTL819X_TXRINGCR);
++	else
++		rtl819x_m32(eth, RTL819X_TX_RING3_EN | RTL819X_TX_RING2_EN,
++			    RTL819X_TX_RING0_EN | RTL819X_TX_RING1_EN,
++			    RTL819X_TXRINGCR);
+ 
+ 	return 0;
+ 
+@@ -780,9 +789,9 @@ static void rtl819x_tx_reclaim(struct rtl819x_eth *eth, unsigned int r,
+ 
+ 		if (_n < 10) {
+ 			_n++;
+-			pr_info("rtl819x-tx: cdp=%08x dma=%08x hw=%u head=%u tail=%u size=%u\n",
+-				cdp, (u32)ring->dma, hw, ring->head,
+-				ring->tail, ring->size);
++			pr_debug("rtl819x-tx: cdp=%08x dma=%08x hw=%u head=%u tail=%u size=%u\n",
++				 cdp, (u32)ring->dma, hw, ring->head,
++				 ring->tail, ring->size);
+ 		}
+ 	}
+ 
+@@ -1335,6 +1344,48 @@ static void rtl819x_intsw_pvid(unsigned int port, u16 vid)
+ 	rtl_sw_w(adres, znach);
+ }
+ 
++static int rtl819x_intsw_flush_type(u32 type, unsigned int count)
++{
++	unsigned int idx, i;
++	int ret;
++
++	rtl_sw_w(RTL_SWTCR0, RTL_EN_STOP_TLU | rtl_sw_r(RTL_SWTCR0));
++	ret = rtl819x_intsw_zhdat(RTL_SWTCR0, RTL_STOP_TLU_READY,
++				  RTL_STOP_TLU_READY);
++	if (ret) {
++		pr_err("rtl819x-sw: flush type %u TLU stop timeout\n", type);
++		return ret;
++	}
++
++	for (i = 0; i < 8; i++)
++		rtl_sw_w(RTL_TCR(i), 0);
++
++	for (idx = 0; idx < count; idx++) {
++		rtl_sw_w(RTL_SWTAA, RTL_SWTBL_BASE + (type << 16) +
++				    idx * RTL_TBL_ENTRY_LEN);
++		rtl_sw_w(RTL_SWTACR, RTL_ACTION_START | RTL_CMD_FORCE);
++		ret = rtl819x_intsw_zhdat(RTL_SWTACR, RTL_ACTION_MASK,
++					  RTL_ACTION_DONE);
++		if (ret) {
++			pr_err("rtl819x-sw: flush type %u idx %u timeout\n",
++			       type, idx);
++			break;
++		}
++	}
++
++	rtl_sw_w(RTL_SWTCR0, ~RTL_EN_STOP_TLU & rtl_sw_r(RTL_SWTCR0));
++	return ret;
++}
++
++static void rtl819x_intsw_flush_tables(void)
++{
++	rtl819x_intsw_flush_type(RTL_TYPE_L2_TABLE,
++				 RTL819X_L2_ROWS * RTL819X_L2_COLS);
++	rtl819x_intsw_flush_type(3 /* MULTICAST */, 64);
++	rtl819x_intsw_flush_type(4 /* NETIF */, 8);
++	rtl819x_intsw_flush_type(RTL_TYPE_VLAN_TABLE, 16);
++}
++
+ /*
+  * Включить / выключить режим роутера на живом интерфейсе.
+  *
+@@ -1357,6 +1408,7 @@ static void rtl819x_router_set(bool on)
+ {
+ 	int ret;
+ 
++	mutex_lock(&rtl819x_sw_lock);
+ 	/*
+ 	 * MAC самого роутера -> только процессор, в обеих группах (FID 0 = LAN,
+ 	 * FID 1 = WAN). Без этой строки в router mode кадр «роутеру» для свитча
+@@ -1393,6 +1445,7 @@ static void rtl819x_router_set(bool on)
+ 	pr_info("rtl819x: router mode %s (vlan %d) MACCR1=%08x P0GMIICR=%08x PVCR0=%08x\n",
+ 		on ? "ON" : "off", ret, rtl_sw_r(0xBB804058),
+ 		rtl_sw_r(0xBB80414C), rtl_sw_r(RTL_PVCR(0)));
++	mutex_unlock(&rtl819x_sw_lock);
+ }
+ 
+ /* ---- экспорт для rtl819x_hwnat.c ---------------------------------------- */
+@@ -1446,6 +1499,8 @@ static ssize_t rtl819x_router_zapis(struct file *file, const char __user *buf,
+ 		return -EFAULT;
+ 	if (c != '0' && c != '1')
+ 		return -EINVAL;
++	if (of_machine_is_compatible("comtrend,jrdu4311"))
++		return (c == '0') ? dlina : -EOPNOTSUPP;
+ 	rtl819x_router_set(c == '1');
+ 	return dlina;
+ }
+@@ -1609,11 +1664,78 @@ static const struct proc_ops rtl819x_hs_ops = {
+ 	.proc_write   = rtl819x_hs_zapis,
+ };
+ 
++static void rtl819x_intsw_nastroit_jrdu4311(void)
++{
++	int ret;
++	unsigned int a;
++
++	pr_info("rtl819x-sw: 32a before PCRP0=%08x PSRP0=%08x PCRP8=%08x VCR0=%08x MEMCR=%08x MSCR=%08x\n",
++		rtl_sw_r(RTL_PCRP(0)), rtl_sw_r(RTL_PSRP(0)),
++		rtl_sw_r(RTL_PCRP(8)), rtl_sw_r(0xBB804A00),
++		rtl_sw_r(0xBB804234), rtl_sw_r(0xBB804410));
++
++	/* Core & QM init from clean reset (boot2-verified MEMCR=0x7F, no 0x4004/0x4008) */
++	rtl_sw_w(0xBB804234, 0x00000000);
++	rtl_sw_w(0xBB804234, 0x0000007F);
++	rtl_sw_w(0xBB804300, rtl_sw_r(0xBB804300) | 0x00200000);
++	rtl_sw_w(0xBB804754, 0x00001249);
++	rtl_sw_w(0xBB8045D8, (rtl_sw_r(0xBB8045D8) & 0xFF000000) | 0x00181818);
++	rtl_sw_w(0xBB8045DC, 0x00000000);
++	rtl_sw_w(0xBB805168, 0x00000000);
++	rtl_sw_w(0xBB80516C, 0x00000000);
++	rtl_sw_w(0xBB805170, 0x00000000);
++	rtl_sw_w(0xBB805100, rtl_sw_r(0xBB805100) | 0x00000001);
++
++	/* MAC & Port 0 RGMII (Pair 1 P0GMIICR=0x00037D50, PCRP0=0x16972039, PCRP1..4/8 untouched) */
++	rtl_sw_w(0xBB804000, rtl_sw_r(0xBB804000) | 0x00001000);
++	rtl_sw_w(0xBB804100, 0x00000001);
++	rtl_sw_w(0xBB80414C, 0x00037D50);
++	rtl_sw_w(RTL_PCRP(0), rtl_sw_r(RTL_PCRP(0)) & ~BIT(3));
++	rtl_sw_w(RTL_PCRP(0), 0x16972039);
++
++	/* ALE & transparent Port 0 <-> CPU Port 8 untagged VLAN 9 */
++	rtl_sw_w(0xBB804410, 0x00000001);
++	rtl_sw_w(0xBB804418, 0x00080000);
++	rtl_sw_w(0xBB804A00, 0x00000000);
++	rtl_sw_w(0xBB804428, 0x00000003);
++
++	rtl819x_intsw_flush_tables();
++	ret = rtl819x_intsw_zapis_vlan(RTL_NASH_VID, 0x101, 0x101, 0);
++	rtl819x_intsw_pvid(0, RTL_NASH_VID);
++	rtl819x_intsw_pvid(8, RTL_NASH_VID);
++
++	/* Enable switch core TX/RX ready */
++	rtl_sw_w(0xBB804204, rtl_sw_r(0xBB804204) | 0x00000001);
++
++	pr_info("rtl819x-sw: 32a after  PCRP0=%08x PSRP0=%08x PCRP8=%08x P0GMIICR=%08x VCR0=%08x MSCR=%08x SIRR=%08x\n",
++		rtl_sw_r(RTL_PCRP(0)), rtl_sw_r(RTL_PSRP(0)),
++		rtl_sw_r(RTL_PCRP(8)), rtl_sw_r(0xBB80414C),
++		rtl_sw_r(0xBB804A00), rtl_sw_r(0xBB804410),
++		rtl_sw_r(0xBB804204));
++	pr_info("rtl819x-sw: 32a VLAN %u = port 0 and 8 untagged (ret=%d) PVCR0=%08x PVCR4=%08x\n",
++		RTL_NASH_VID, ret, rtl_sw_r(RTL_PVCR(0)), rtl_sw_r(RTL_PVCR(4)));
++
++	if (unlikely(rtl819x_reg_dump)) {
++		for (a = 0xBB804000; a < 0xBB804F00; a += 32)
++			pr_info("SWREG %08x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++				a,
++				rtl_sw_r(a +  0), rtl_sw_r(a +  4),
++				rtl_sw_r(a +  8), rtl_sw_r(a + 12),
++				rtl_sw_r(a + 16), rtl_sw_r(a + 20),
++				rtl_sw_r(a + 24), rtl_sw_r(a + 28));
++	}
++}
++
+ static void rtl819x_intsw_nastroit(void)
+ {
+ 	unsigned int port;
+ 	int ret;
+ 
++	if (of_machine_is_compatible("comtrend,jrdu4311")) {
++		rtl819x_intsw_nastroit_jrdu4311();
++		return;
++	}
++
+ 	pr_info("rtl819x-sw: before PCRP0=%08x PCRP1=%08x PCRP3=%08x\n",
+ 		rtl_sw_r(RTL_PCRP(0)), rtl_sw_r(RTL_PCRP(1)),
+ 		rtl_sw_r(RTL_PCRP(3)));
+@@ -1764,7 +1886,7 @@ static void rtl819x_intsw_nastroit(void)
+ 	 * читается из загрузчика, где сеть работает. Разница между двумя
+ 	 * снимками и есть то, чего мы не делаем.
+ 	 */
+-	{
++	if (unlikely(rtl819x_reg_dump)) {
+ 		unsigned int a;
+ 
+ 		for (a = 0xBB804000; a < 0xBB804F00; a += 32)
+@@ -1948,9 +2070,9 @@ static netdev_tx_t rtl819x_start_xmit(struct sk_buff *skb,
+ 
+ 		if (_m < 10) {
+ 			_m++;
+-			pr_info("rtl819x-tx: frame %d, len=%u head=%u tail=%u icr=%08x\n",
+-				_m, hwlen, ring->head, ring->tail,
+-				rtl819x_r32(eth, RTL819X_CPUICR));
++			pr_debug("rtl819x-tx: frame %d, len=%u head=%u tail=%u icr=%08x\n",
++				 _m, hwlen, ring->head, ring->tail,
++				 rtl819x_r32(eth, RTL819X_CPUICR));
+ 		}
+ 	}
+ 
+@@ -1978,11 +2100,29 @@ static int rtl819x_open(struct net_device *dev)
+ 		return ret;
+ 	}
+ 
++	mutex_lock(&rtl819x_sw_lock);
++	if (of_machine_is_compatible("comtrend,jrdu4311")) {
++		/* Emulate cold normal-boot state: wipe any boot2 ESC switch state via SIRR[2] + CLK[11] */
++		rtl819x_w32(eth, 0, RTL819X_CPUIIMR);
++		rtl819x_w32(eth, 0, RTL819X_CPUICR);
++		rtl_sw_w(0xBB804204, 0x00000000);
++		rtl_sw_w(0xBB804204, rtl_sw_r(0xBB804204) | 0x00000004);
++		msleep(300);
++		rtl_sw_w(0xB8000010, rtl_sw_r(0xB8000010) & ~0x00000800U);
++		msleep(300);
++		rtl_sw_w(0xB8000010, rtl_sw_r(0xB8000010) | 0x00003800U);
++		msleep(50);
++		rtl_sw_w(0xBB804204, 0x00000000);
++		pr_info("rtl819x-sw: 32a normal-boot clean reset complete (clk=%08x)\n",
++			rtl_sw_r(0xB8000010));
++	}
++
+ 	if (eth->soc->hw_init)
+ 		eth->soc->hw_init(eth);
+ 
+ 	ret = rtl819x_rings_init(eth);
+ 	if (ret) {
++		mutex_unlock(&rtl819x_sw_lock);
+ 		netdev_err(dev, "cannot allocate descriptor rings\n");
+ 		free_irq(eth->irq, dev);
+ 		return ret;
+@@ -1990,9 +2130,11 @@ static int rtl819x_open(struct net_device *dev)
+ 
+ 	napi_enable(&eth->napi);
+ 
+-
+ 	rtl819x_intsw_nastroit();
++	mutex_unlock(&rtl819x_sw_lock);
+ 
++	/* ACK any latched status before enabling TX/RX and IRQs */
++	rtl819x_w32(eth, rtl819x_r32(eth, RTL819X_CPUIISR), RTL819X_CPUIISR);
+ 	/* разрешаем приём и передачу */
+ 	rtl819x_m32(eth, 0, RTL819X_TXCMD | RTL819X_RXCMD, RTL819X_CPUICR);
+ 	rtl819x_irq_enable_rx(eth);
+@@ -2001,7 +2143,7 @@ static int rtl819x_open(struct net_device *dev)
+ 	 * Снимок регистров сетевого контроллера - снят ПОСЛЕ разрешения приёма и передачи, иначе сравнение мнимое
+ 	 * тем же способом, каким сличали коммутатор.
+ 	 */
+-	{
++	if (unlikely(rtl819x_reg_dump)) {
+ 		unsigned int a;
+ 
+ 		for (a = 0xB8010000; a < 0xB8010200; a += 32)
+@@ -2277,7 +2419,9 @@ static int rtl819x_eth_probe(struct platform_device *pdev)
+ 	 * роутера она едет в дескрипторе, в старом режиме драйвер сам кладёт
+ 	 * её в кадр (rtl819x_start_xmit). Как у донора DIR-842.
+ 	 */
+-	dev->features |= NETIF_F_HW_VLAN_CTAG_TX | NETIF_F_HW_VLAN_CTAG_RX;
++	if (!of_machine_is_compatible("comtrend,jrdu4311"))
++		dev->features |= NETIF_F_HW_VLAN_CTAG_TX |
++				 NETIF_F_HW_VLAN_CTAG_RX;
+ 	/*
+ 	 * Аппаратный NAT: NETIF_F_HW_TC — билет входа для tc_can_offload()
+ 	 * и метка «этот netdev умеет offload» для ядра. Ядро само решает,
+diff --git a/target/linux/rtl819x/patches-6.18/999-rtl8365mb-step3-2b-rtl8370mb-dsa.patch b/target/linux/rtl819x/patches-6.18/999-rtl8365mb-step3-2b-rtl8370mb-dsa.patch
+new file mode 100644
+index 0000000..b8819a9
+--- /dev/null
++++ b/target/linux/rtl819x/patches-6.18/999-rtl8365mb-step3-2b-rtl8370mb-dsa.patch
+@@ -0,0 +1,252 @@
++diff --git a/drivers/net/dsa/realtek/rtl8365mb_main.c b/drivers/net/dsa/realtek/rtl8365mb_main.c
++index 54ff135..cb49fae 100644
++--- a/drivers/net/dsa/realtek/rtl8365mb_main.c
+++++ b/drivers/net/dsa/realtek/rtl8365mb_main.c
++@@ -346,6 +346,15 @@
++ #define   RTL8365MB_DIGITAL_INTERFACE_FORCE_DUPLEX_MASK		0x0004
++ #define   RTL8365MB_DIGITAL_INTERFACE_FORCE_SPEED_MASK		0x0003
++ 
+++/* RTL8370MB (0x6368) EXT2 forced link mirror register */
+++#define RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_REG		0x1DC1
+++#define   RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_RXPAUSE_MASK	0x4000
+++#define   RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_TXPAUSE_MASK	0x2000
+++#define   RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_DUPLEX_MASK	0x0400
+++#define   RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_LINK_MASK	0x0200
+++#define   RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_SPEED_MASK	0x0180
+++#define   RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_MASK		0x6780
+++
++ /* CPU port mask register - controls which ports are treated as CPU ports */
++ #define RTL8365MB_CPU_PORT_MASK_REG	0x1219
++ #define   RTL8365MB_CPU_PORT_MASK_MASK	0x07FF
++@@ -389,7 +398,7 @@
++ #define RTL8365MB_MSTI_CTRL_BASE			0x0A00
++ #define RTL8365MB_MSTI_CTRL_REG(_msti, _physport) \
++ 		(RTL8365MB_MSTI_CTRL_BASE + ((_msti) << 1) + ((_physport) >> 3))
++-#define   RTL8365MB_MSTI_CTRL_PORT_STATE_OFFSET(_physport) ((_physport) << 1)
+++#define   RTL8365MB_MSTI_CTRL_PORT_STATE_OFFSET(_physport) (((_physport) & 0x7) << 1)
++ #define   RTL8365MB_MSTI_CTRL_PORT_STATE_MASK(_physport) \
++ 		(0x3 << RTL8365MB_MSTI_CTRL_PORT_STATE_OFFSET((_physport)))
++ 
++@@ -467,7 +476,8 @@ enum rtl8365mb_vlan_egress_mode {
++ #define RTL8365MB_MIB_ADDRESS_REG		0x1004
++ #define   RTL8365MB_MIB_ADDRESS_PORT_OFFSET	0x007C
++ #define   RTL8365MB_MIB_ADDRESS(_p, _x) \
++-		(((RTL8365MB_MIB_ADDRESS_PORT_OFFSET) * (_p) + (_x)) >> 2)
+++		(((RTL8365MB_MIB_ADDRESS_PORT_OFFSET) * (_p) + \
+++		  (((_p) >= 8) ? 0x44U : 0U) + (_x)) >> 2)
++ 
++ #define RTL8365MB_MIB_CTRL0_REG			0x1005
++ #define   RTL8365MB_MIB_CTRL0_RESET_MASK	0x0002
++@@ -630,6 +640,15 @@ static const struct rtl8365mb_jam_tbl_entry rtl8365mb_init_jam_8365mb_vc[] = {
++ 	{ 0x13F0, 0x0000 },
++ };
++ 
+++/* Verified State-A EXT2 / analog settings for RTL8370MB (0x6368:0x0010);
+++ * clear only 0x18E0[0] (HW RLDP) so 0x8899 proto 0x23 stops at boot.
+++ */
+++static const struct rtl8365mb_jam_tbl_entry rtl8365mb_init_jam_8370mb[] = {
+++	{ 0x1205, 0x03FF }, { 0x1D92, 0x071F }, { 0x1B33, 0x0000 },
+++	{ 0x1B24, 0x0000 }, { 0x1B25, 0x0000 }, { 0x13E2, 0x0126 },
+++	{ 0x13F9, 0x0024 }, { 0x18E0, 0x4004 },
+++};
+++
++ static const struct rtl8365mb_jam_tbl_entry rtl8365mb_init_jam_common[] = {
++ 	{ 0x1200, 0x7FCB }, { 0x0884, 0x0003 }, { 0x06EB, 0x0001 },
++ 	{ 0x03Fa, 0x0007 }, { 0x08C8, 0x00C0 }, { 0x0A30, 0x020E },
++@@ -762,6 +779,17 @@ static const struct rtl8365mb_chip_info rtl8365mb_chip_infos[] = {
++ 		.jam_table = rtl8365mb_init_jam_8365mb_vc,
++ 		.jam_size = ARRAY_SIZE(rtl8365mb_init_jam_8365mb_vc),
++ 	},
+++	{
+++		.name = "RTL8370MB",
+++		.chip_id = 0x6368,
+++		.chip_ver = 0x0010,
+++		.extints = {
+++			{ 9, 2, PHY_INTF(MII) | PHY_INTF(TMII) |
+++				PHY_INTF(RMII) | PHY_INTF(RGMII) },
+++		},
+++		.jam_table = rtl8365mb_init_jam_8370mb,
+++		.jam_size = ARRAY_SIZE(rtl8365mb_init_jam_8370mb),
+++	},
++ };
++ 
++ enum rtl8365mb_stp_state {
++@@ -1147,6 +1175,24 @@ static int rtl8365mb_ext_config_rgmii(struct realtek_priv *priv, int port,
++ 	if (ret)
++ 		return ret;
++ 
+++	if (extint->id == 2) {
+++		u32 rb = 0;
+++		u32 exp = FIELD_PREP(RTL8365MB_EXT_RGMXF_TXDELAY_MASK, tx_delay) |
+++			  FIELD_PREP(RTL8365MB_EXT_RGMXF_RXDELAY_MASK, rx_delay);
+++
+++		ret = regmap_read(priv->map, RTL8365MB_EXT_RGMXF_REG(extint->id),
+++				  &rb);
+++		if (ret)
+++			return ret;
+++		if ((rb & (RTL8365MB_EXT_RGMXF_TXDELAY_MASK |
+++			   RTL8365MB_EXT_RGMXF_RXDELAY_MASK)) != exp) {
+++			dev_err(priv->dev,
+++				"0x13C5 RGMII delay mismatch: wrote=0x%04x read=0x%04x\n",
+++				exp, rb & 0xFFFFU);
+++			return -EIO;
+++		}
+++	}
+++
++ 	ret = regmap_update_bits(
++ 		priv->map, RTL8365MB_DIGITAL_INTERFACE_SELECT_REG(extint->id),
++ 		RTL8365MB_DIGITAL_INTERFACE_SELECT_MODE_MASK(extint->id),
++@@ -1616,6 +1662,26 @@ static int rtl8365mb_ext_config_forcemode(struct realtek_priv *priv, int port,
++ 	if (ret)
++ 		return ret;
++ 
+++	if (extint->id == 2) {
+++		u32 ext2_val =
+++			FIELD_PREP(RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_RXPAUSE_MASK,
+++				   r_rx_pause) |
+++			FIELD_PREP(RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_TXPAUSE_MASK,
+++				   r_tx_pause) |
+++			FIELD_PREP(RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_DUPLEX_MASK,
+++				   r_duplex) |
+++			FIELD_PREP(RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_LINK_MASK,
+++				   r_link) |
+++			FIELD_PREP(RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_SPEED_MASK,
+++				   r_speed);
+++
+++		ret = regmap_update_bits(
+++			priv->map, RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_REG,
+++			RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_MASK, ext2_val);
+++		if (ret)
+++			return ret;
+++	}
+++
++ 	return 0;
++ }
++ 
++@@ -1791,6 +1857,28 @@ static void rtl8365mb_phylink_mac_link_up(struct phylink_config *config,
++ 		 * rtl8365mb_pcs_link_up() because pcs_link_up() carries no
++ 		 * pause information.
++ 		 */
+++		if (mb->chip_info->chip_id == 0x6368 && port == 9) {
+++			static const u16 regs[] = {
+++				0x13C5, 0x13C3, 0x13C4, 0x1DC1,
+++				0x1219, 0x121A, 0x0890, 0x0891,
+++				0x0892, 0x0A00, 0x0A01,
+++			};
+++			u32 vals[ARRAY_SIZE(regs)] = {};
+++			unsigned int j;
+++
+++			for (j = 0; j < ARRAY_SIZE(regs); j++)
+++				regmap_read(priv->map, regs[j], &vals[j]);
+++
+++			dev_info(priv->dev,
+++				 "32b EXT2 up: 13C5=%04x 13C3=%04x 13C4=%04x 1DC1=%04x 1219=%04x 121A=%04x 0890..2=%04x/%04x/%04x 0A00..1=%04x/%04x\n",
+++				 vals[0] & 0xFFFF, vals[1] & 0xFFFF,
+++				 vals[2] & 0xFFFF, vals[3] & 0xFFFF,
+++				 vals[4] & 0xFFFF, vals[5] & 0xFFFF,
+++				 vals[6] & 0xFFFF, vals[7] & 0xFFFF,
+++				 vals[8] & 0xFFFF, vals[9] & 0xFFFF,
+++				 vals[10] & 0xFFFF);
+++		}
+++
++ 		if (rtl8365mb_interface_is_serdes(interface)) {
++ 			u32 val = 0;
++ 
++@@ -2252,17 +2340,37 @@ static int rtl8365mb_port_remove_isolation(struct realtek_priv *priv, int port,
++ static int rtl8365mb_mib_counter_read(struct realtek_priv *priv, int port,
++ 				      u32 offset, u32 length, u64 *mibvalue)
++ {
+++	u32 mib_addr = RTL8365MB_MIB_ADDRESS(port, offset);
+++	u32 cur_addr = 0;
++ 	u64 tmpvalue = 0;
++ 	u32 val;
++ 	int ret;
++ 	int i;
++ 
+++	/* Anti-latch: if 0x1004 already matches mib_addr, touch another entry
+++	 * first so the hardware refreshes the counter snapshot.
+++	 */
+++	ret = regmap_read(priv->map, RTL8365MB_MIB_ADDRESS_REG, &cur_addr);
+++	if (ret)
+++		return ret;
+++	if ((cur_addr & 0xFFFFU) == mib_addr) {
+++		ret = regmap_write(priv->map, RTL8365MB_MIB_ADDRESS_REG,
+++				   mib_addr + 1U);
+++		if (ret)
+++			return ret;
+++		ret = regmap_read_poll_timeout(priv->map,
+++					       RTL8365MB_MIB_CTRL0_REG, val,
+++					       !(val & RTL8365MB_MIB_CTRL0_BUSY_MASK),
+++					       10, 100);
+++		if (ret)
+++			return ret;
+++	}
+++
++ 	/* The MIB address is an SRAM address. We request a particular address
++ 	 * and then poll the control register before reading the value from some
++ 	 * counter registers.
++ 	 */
++-	ret = regmap_write(priv->map, RTL8365MB_MIB_ADDRESS_REG,
++-			   RTL8365MB_MIB_ADDRESS(port, offset));
+++	ret = regmap_write(priv->map, RTL8365MB_MIB_ADDRESS_REG, mib_addr);
++ 	if (ret)
++ 		return ret;
++ 
++@@ -2975,6 +3083,21 @@ static int rtl8365mb_switch_init(struct realtek_priv *priv)
++ 			return ret;
++ 	}
++ 
+++	/* RTL8370MB (0x6368) post-common overrides matching verified State A */
+++	if (ci->chip_id == 0x6368) {
+++		static const struct rtl8365mb_jam_tbl_entry post_8370mb[] = {
+++			{ 0x09DA, 0x0017 },
+++			{ 0x03FA, 0x0004 },
+++		};
+++
+++		for (i = 0; i < ARRAY_SIZE(post_8370mb); i++) {
+++			ret = regmap_write(priv->map, post_8370mb[i].reg,
+++					   post_8370mb[i].val);
+++			if (ret)
+++				return ret;
+++		}
+++	}
+++
++ 	return 0;
++ }
++ 
++@@ -3187,6 +3312,35 @@ static int rtl8365mb_setup(struct dsa_switch *ds)
++ 		goto out_teardown_irq;
++ 	}
++ 
+++	if (mb->chip_info->chip_id == 0x6368) {
+++		static const u16 regs[] = {
+++			0x13C5, 0x13C3, 0x13C4, 0x1DC1,
+++			0x1219, 0x121A, 0x0890, 0x0891,
+++			0x0892, 0x0A00, 0x0A01, 0x09DA,
+++			0x03FA, 0x1205,
+++		};
+++		u32 vals[ARRAY_SIZE(regs)] = {};
+++		u32 rldp_val = 0;
+++		unsigned int j;
+++
+++		for (j = 0; j < ARRAY_SIZE(regs); j++)
+++			regmap_read(priv->map, regs[j], &vals[j]);
+++
+++		dev_info(priv->dev,
+++			 "32b setup: 13C5=%04x 13C3=%04x 13C4=%04x 1DC1=%04x 1219=%04x 121A=%04x 0890..2=%04x/%04x/%04x 0A00..1=%04x/%04x 09DA=%04x 03FA=%04x 1205=%04x\n",
+++			 vals[0] & 0xFFFF, vals[1] & 0xFFFF,
+++			 vals[2] & 0xFFFF, vals[3] & 0xFFFF,
+++			 vals[4] & 0xFFFF, vals[5] & 0xFFFF,
+++			 vals[6] & 0xFFFF, vals[7] & 0xFFFF,
+++			 vals[8] & 0xFFFF, vals[9] & 0xFFFF,
+++			 vals[10] & 0xFFFF, vals[11] & 0xFFFF,
+++			 vals[12] & 0xFFFF, vals[13] & 0xFFFF);
+++
+++		if (!regmap_read(priv->map, 0x18E0, &rldp_val))
+++			dev_info(priv->dev, "RTL8370MB RLDP: 0x18E0=%04x\n",
+++				 rldp_val & 0xFFFFU);
+++	}
+++
++ 	return 0;
++ 
++ out_teardown_irq:
+diff --git a/target/linux/rtl819x/patches-6.18/999b-rtl819x-dsa-rtl8370mb-jrdu4311-leds.patch b/target/linux/rtl819x/patches-6.18/999b-rtl819x-dsa-rtl8370mb-jrdu4311-leds.patch
+new file mode 100644
+index 0000000..09f77a4
+--- /dev/null
++++ b/target/linux/rtl819x/patches-6.18/999b-rtl819x-dsa-rtl8370mb-jrdu4311-leds.patch
+@@ -0,0 +1,322 @@
++diff --git a/drivers/net/dsa/realtek/Kconfig b/drivers/net/dsa/realtek/Kconfig
++index d6eb671..dccf42a 100644
++--- a/drivers/net/dsa/realtek/Kconfig
+++++ b/drivers/net/dsa/realtek/Kconfig
++@@ -36,6 +36,12 @@ config NET_DSA_REALTEK_RTL8365MB
++ 	help
++ 	  Select to enable support for Realtek RTL8365MB-VC and RTL8367S.
++ 
+++config NET_DSA_REALTEK_RTL8365MB_LEDS
+++	bool
+++	depends on (LEDS_CLASS=y || LEDS_CLASS=NET_DSA_REALTEK_RTL8365MB)
+++	depends on NET_DSA_REALTEK_RTL8365MB
+++	default NET_DSA_REALTEK_RTL8365MB
+++
++ config NET_DSA_REALTEK_RTL8366RB
++ 	tristate "Realtek RTL8366RB switch driver"
++ 	depends on NET_DSA_REALTEK_SMI || NET_DSA_REALTEK_MDIO
++diff --git a/drivers/net/dsa/realtek/rtl8365mb_main.c b/drivers/net/dsa/realtek/rtl8365mb_main.c
++index 3452a97..6e1eb8d 100644
++--- a/drivers/net/dsa/realtek/rtl8365mb_main.c
+++++ b/drivers/net/dsa/realtek/rtl8365mb_main.c
++@@ -94,6 +94,8 @@
++ #include <linux/bitfield.h>
++ #include <linux/bitops.h>
++ #include <linux/interrupt.h>
+++#include <linux/leds.h>
+++#include <linux/of.h>
++ #include <linux/irqdomain.h>
++ #include <linux/mii.h>
++ #include <linux/mutex.h>
++@@ -355,6 +357,32 @@
++ #define   RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_SPEED_MASK	0x0180
++ #define   RTL8365MB_DIGITAL_INTERFACE_FORCE_EXT2_MASK		0x6780
++ 
+++/* RTL8370MB / Comtrend JRDU4311 remapped front-port LED registers */
+++#define RTL8365MB_LED_CTRL_REG			0x1B00
+++#define   RTL8365MB_LED_CTRL_OUTPUT_DIS_MASK	0x0008
+++#define   RTL8365MB_LED_CTRL_OP_MODE_MASK	0x0001
+++#define   RTL8365MB_LED_CTRL_PARALLEL_MASK	(RTL8365MB_LED_CTRL_OUTPUT_DIS_MASK | RTL8365MB_LED_CTRL_OP_MODE_MASK)
+++#define RTL8365MB_LED_BLINK_REG			0x1B02
+++#define   RTL8365MB_LED_BLINK_RATE_MASK		0x000E
+++#define   RTL8365MB_LED_BLINK_RATE_256MS	3U
+++#define RTL8365MB_LED_INDICATE_CTRL_REG		0x1B03
+++#define RTL8365MB_LED_FORCE_BASE		0x1B08
+++#define RTL8365MB_LED_FORCE_REG(_grp)		(RTL8365MB_LED_FORCE_BASE + ((_grp) << 1))
+++#define RTL8365MB_LED_GRP_ENABLE_01_REG		0x1B24
+++#define RTL8365MB_LED_GRP_ENABLE_2_REG		0x1B25
+++#define RTL8365MB_LED_OP_MODE_REG		0x1B26
+++#define   RTL8365MB_LED_OP_MODE_SERIAL_MASK	0x0003
+++#define RTL8365MB_LED_GRP_ENABLE_EXT_REG	0x1B33
+++
+++/* Stock /proc/comtrend/LED1..8 -> rtl8367c_setAsicForceLed:
+++ * value 2 (SDK string LED_FORCE_OFF) = steady ON on JRDU4311,
+++ * value 3 (SDK string LED_FORCE_ON)  = OFF on JRDU4311
+++ * (active-high pin polarity). Keep named constants for one-line swap.
+++ */
+++#define RTL8365MB_JRDU4311_LED_VAL_DARK		3U
+++#define RTL8365MB_JRDU4311_LED_VAL_LIT		2U
+++#define RTL8365MB_JRDU4311_NUM_LEDS		8
+++
++ /* CPU port mask register - controls which ports are treated as CPU ports */
++ #define RTL8365MB_CPU_PORT_MASK_REG	0x1219
++ #define   RTL8365MB_CPU_PORT_MASK_MASK	0x07FF
++@@ -876,6 +904,16 @@ struct rtl8365mb_port {
++  *
++  * Private data for this driver.
++  */
+++#if IS_ENABLED(CONFIG_NET_DSA_REALTEK_RTL8365MB_LEDS)
+++struct rtl8365mb_jrdu4311_led {
+++	struct rtl8365mb *mb;
+++	u8 group;
+++	u8 shift;
+++	char name[16];
+++	struct led_classdev cdev;
+++};
+++#endif
+++
++ struct rtl8365mb {
++ 	struct realtek_priv *priv;
++ 	int irq;
++@@ -885,6 +923,12 @@ struct rtl8365mb {
++ 	struct rtl8365mb_port ports[RTL8365MB_MAX_NUM_PORTS];
++ 	struct phylink_pcs pcs;
++ 	bool sds_supported;
+++#if IS_ENABLED(CONFIG_NET_DSA_REALTEK_RTL8365MB_LEDS)
+++	struct rtl8365mb_jrdu4311_led jrdu4311_leds[RTL8365MB_JRDU4311_NUM_LEDS];
+++	u16 jrdu4311_led_shadow[3];
+++	unsigned int jrdu4311_num_leds;
+++	bool jrdu4311_leds_ready;
+++#endif
++ };
++ 
++ #define pcs_to_rtl8365mb(_pcs) container_of((_pcs), struct rtl8365mb, pcs)
++@@ -3119,6 +3163,196 @@ static int rtl8365mb_reset_chip(struct realtek_priv *priv)
++ 					20000, 1e6);
++ }
++ 
+++#if IS_ENABLED(CONFIG_NET_DSA_REALTEK_RTL8365MB_LEDS)
+++struct rtl8365mb_jrdu4311_led_map {
+++	u8 group;
+++	u8 shift;
+++};
+++
+++/* lanN = switch port N-1 [INFERRED]; rendered RTL8370MB.pdf p.19 (pins 114-121) */
+++static const struct rtl8365mb_jrdu4311_led_map rtl8365mb_jrdu4311_led_slots[RTL8365MB_JRDU4311_NUM_LEDS] = {
+++	[0] = { 0, 4 }, /* lan1 -> (2, 0) P2LED0 pin 120 0x1B08[5:4] */
+++	[1] = { 2, 4 }, /* lan2 -> (2, 2) P2LED2 pin 119 0x1B0C[5:4] */
+++	[2] = { 0, 6 }, /* lan3 -> (3, 0) P3LED0 pin 118 0x1B08[7:6] */
+++	[3] = { 2, 6 }, /* lan4 -> (3, 2) P3LED2 pin 117 0x1B0C[7:6] */
+++	[4] = { 1, 6 }, /* lan5 -> (3, 1) P3LED1 pin 116 0x1B0A[7:6] */
+++	[5] = { 1, 8 }, /* lan6 -> (4, 1) P4LED1 pin 115 0x1B0A[9:8] */
+++	[6] = { 0, 8 }, /* lan7 -> (4, 0) P4LED0 pin 114 0x1B08[9:8] */
+++	[7] = { 1, 4 }, /* lan8 -> (2, 1) P2LED1 pin 121 0x1B0A[5:4] */
+++};
+++
+++static int rtl8365mb_jrdu4311_led_set_blocking(struct led_classdev *cdev,
+++					       enum led_brightness brightness)
+++{
+++	struct rtl8365mb_jrdu4311_led *led =
+++		container_of(cdev, struct rtl8365mb_jrdu4311_led, cdev);
+++	struct rtl8365mb *mb = led->mb;
+++	struct realtek_priv *priv = mb->priv;
+++	u16 reg = RTL8365MB_LED_FORCE_REG(led->group);
+++	u16 mask = (u16)(0x3U << led->shift);
+++	u16 mode = (brightness == LED_OFF) ? RTL8365MB_JRDU4311_LED_VAL_DARK :
+++					     RTL8365MB_JRDU4311_LED_VAL_LIT;
+++	u16 val = (u16)(mode << led->shift);
+++	u16 next;
+++	int ret = 0;
+++
+++	rtl83xx_lock(priv);
+++	if (mb->jrdu4311_leds_ready) {
+++		next = (mb->jrdu4311_led_shadow[led->group] & ~mask) | val;
+++		if (next != mb->jrdu4311_led_shadow[led->group]) {
+++			ret = regmap_write(priv->map_nolock, reg, next);
+++			if (!ret)
+++				mb->jrdu4311_led_shadow[led->group] = next;
+++		}
+++	}
+++	rtl83xx_unlock(priv);
+++
+++	return ret;
+++}
+++
+++static void rtl8365mb_jrdu4311_leds_teardown(struct realtek_priv *priv)
+++{
+++	struct rtl8365mb *mb = priv->chip_data;
+++	unsigned int i;
+++
+++	for (i = 0; i < mb->jrdu4311_num_leds; i++)
+++		led_classdev_unregister(&mb->jrdu4311_leds[i].cdev);
+++
+++	rtl83xx_lock(priv);
+++	mb->jrdu4311_leds_ready = false;
+++	mb->jrdu4311_num_leds = 0;
+++	rtl83xx_unlock(priv);
+++}
+++
+++static int rtl8365mb_jrdu4311_leds_setup(struct realtek_priv *priv)
+++{
+++	struct rtl8365mb *mb = priv->chip_data;
+++	u32 v_1b00 = 0, v_1b03 = 0, v_1b24 = 0, v_1b25 = 0, v_1b33 = 0;
+++	unsigned int i, g;
+++	int ret;
+++
+++	if (mb->chip_info->chip_id != 0x6368 ||
+++	    !of_machine_is_compatible("comtrend,jrdu4311"))
+++		return 0;
+++
+++	rtl83xx_lock(priv);
+++
+++	/* a. Force-dark all 8 remapped LED slots before enabling output gates */
+++	for (g = 0; g < 3; g++) {
+++		u32 val = 0;
+++
+++		ret = regmap_read(priv->map_nolock, RTL8365MB_LED_FORCE_REG(g),
+++				  &val);
+++		if (ret)
+++			goto out_unlock;
+++		mb->jrdu4311_led_shadow[g] = val & 0xFFFFU;
+++	}
+++	for (i = 0; i < RTL8365MB_JRDU4311_NUM_LEDS; i++) {
+++		u8 sh = rtl8365mb_jrdu4311_led_slots[i].shift;
+++
+++		g = rtl8365mb_jrdu4311_led_slots[i].group;
+++
+++		mb->jrdu4311_led_shadow[g] &= (u16)~(0x3U << sh);
+++		mb->jrdu4311_led_shadow[g] |=
+++			(u16)(RTL8365MB_JRDU4311_LED_VAL_DARK << sh);
+++	}
+++	for (g = 0; g < 3; g++) {
+++		ret = regmap_write(priv->map_nolock, RTL8365MB_LED_FORCE_REG(g),
+++				   mb->jrdu4311_led_shadow[g]);
+++		if (ret)
+++			goto out_unlock;
+++	}
+++
+++	/* b. LED_CONFIG_LEDOFF, 256 ms blink rate, parallel output enabled */
+++	ret = regmap_write(priv->map_nolock, RTL8365MB_LED_INDICATE_CTRL_REG,
+++			   0x0000);
+++	if (ret)
+++		goto out_unlock;
+++	ret = regmap_update_bits(priv->map_nolock, RTL8365MB_LED_BLINK_REG,
+++				 RTL8365MB_LED_BLINK_RATE_MASK,
+++				 FIELD_PREP(RTL8365MB_LED_BLINK_RATE_MASK,
+++					    RTL8365MB_LED_BLINK_RATE_256MS));
+++	if (ret)
+++		goto out_unlock;
+++	ret = regmap_update_bits(priv->map_nolock, RTL8365MB_LED_CTRL_REG,
+++				 RTL8365MB_LED_CTRL_PARALLEL_MASK, 0x0000);
+++	if (ret)
+++		goto out_unlock;
+++	ret = regmap_update_bits(priv->map_nolock, RTL8365MB_LED_OP_MODE_REG,
+++				 RTL8365MB_LED_OP_MODE_SERIAL_MASK, 0x0000);
+++	if (ret)
+++		goto out_unlock;
+++
+++	/* c. Enable only the 8 front-LED gates (0x1B25 bit 4 P4LED2 stays 0) */
+++	ret = regmap_write(priv->map_nolock, RTL8365MB_LED_GRP_ENABLE_01_REG,
+++			   0x1C1C);
+++	if (ret)
+++		goto out_unlock;
+++	ret = regmap_write(priv->map_nolock, RTL8365MB_LED_GRP_ENABLE_2_REG,
+++			   0x000C);
+++	if (ret)
+++		goto out_unlock;
+++	ret = regmap_write(priv->map_nolock, RTL8365MB_LED_GRP_ENABLE_EXT_REG,
+++			   0x0000);
+++	if (ret)
+++		goto out_unlock;
+++
+++	regmap_read(priv->map_nolock, RTL8365MB_LED_CTRL_REG, &v_1b00);
+++	regmap_read(priv->map_nolock, RTL8365MB_LED_INDICATE_CTRL_REG, &v_1b03);
+++	regmap_read(priv->map_nolock, RTL8365MB_LED_GRP_ENABLE_01_REG, &v_1b24);
+++	regmap_read(priv->map_nolock, RTL8365MB_LED_GRP_ENABLE_2_REG, &v_1b25);
+++	regmap_read(priv->map_nolock, RTL8365MB_LED_GRP_ENABLE_EXT_REG, &v_1b33);
+++
+++	mb->jrdu4311_leds_ready = true;
+++	rtl83xx_unlock(priv);
+++
+++	/* e. Compact setup readback line */
+++	dev_info(priv->dev,
+++		 "jrdu4311 LEDs: 1B00=%04x 1B03=%04x 1B24=%04x 1B25=%04x 1B33=%04x\n",
+++		 v_1b00 & 0xFFFFU, v_1b03 & 0xFFFFU, v_1b24 & 0xFFFFU,
+++		 v_1b25 & 0xFFFFU, v_1b33 & 0xFFFFU);
+++
+++	/* d. Register green:lan-1..green:lan-8 */
+++	for (i = 0; i < RTL8365MB_JRDU4311_NUM_LEDS; i++) {
+++		struct rtl8365mb_jrdu4311_led *led = &mb->jrdu4311_leds[i];
+++
+++		led->mb = mb;
+++		led->group = rtl8365mb_jrdu4311_led_slots[i].group;
+++		led->shift = rtl8365mb_jrdu4311_led_slots[i].shift;
+++		snprintf(led->name, sizeof(led->name), "green:lan-%u", i + 1);
+++		led->cdev.name = led->name;
+++		led->cdev.max_brightness = 1;
+++		led->cdev.brightness = LED_OFF;
+++		led->cdev.brightness_set_blocking =
+++			rtl8365mb_jrdu4311_led_set_blocking;
+++
+++		ret = led_classdev_register(priv->dev, &led->cdev);
+++		if (ret) {
+++			dev_err(priv->dev,
+++				"failed to register %s: %d\n", led->name, ret);
+++			rtl8365mb_jrdu4311_leds_teardown(priv);
+++			return ret;
+++		}
+++		mb->jrdu4311_num_leds++;
+++	}
+++
+++	return 0;
+++
+++out_unlock:
+++	rtl83xx_unlock(priv);
+++	return ret;
+++}
+++#else
+++static inline int rtl8365mb_jrdu4311_leds_setup(struct realtek_priv *priv)
+++{
+++	return 0;
+++}
+++
+++static inline void rtl8365mb_jrdu4311_leds_teardown(struct realtek_priv *priv)
+++{
+++}
+++#endif
+++
++ static int rtl8365mb_setup(struct dsa_switch *ds)
++ {
++ 	struct realtek_priv *priv = ds->priv;
++@@ -3312,6 +3546,13 @@ static int rtl8365mb_setup(struct dsa_switch *ds)
++ 		goto out_teardown_irq;
++ 	}
++ 
+++	ret = rtl8365mb_jrdu4311_leds_setup(priv);
+++	if (ret) {
+++		dev_err(priv->dev, "failed to setup jrdu4311 LEDs: %pe\n",
+++			ERR_PTR(ret));
+++		goto out_teardown_stats;
+++	}
+++
++ 	if (mb->chip_info->chip_id == 0x6368) {
++ 		static const u16 regs[] = {
++ 			0x13C5, 0x13C3, 0x13C4, 0x1DC1,
++@@ -3343,6 +3584,9 @@ static int rtl8365mb_setup(struct dsa_switch *ds)
++ 
++ 	return 0;
++ 
+++out_teardown_stats:
+++	rtl8365mb_stats_teardown(priv);
+++
++ out_teardown_irq:
++ 	rtl8365mb_irq_teardown(priv);
++ 
++@@ -3354,6 +3598,7 @@ static void rtl8365mb_teardown(struct dsa_switch *ds)
++ {
++ 	struct realtek_priv *priv = ds->priv;
++ 
+++	rtl8365mb_jrdu4311_leds_teardown(priv);
++ 	rtl8365mb_stats_teardown(priv);
++ 	rtl8365mb_irq_teardown(priv);
++ }
