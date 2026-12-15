@@ -123,12 +123,13 @@ cmd_stock_backup() {
 	require_stock_env
 	mkdir -p "$outdir" || die "cannot create $outdir"
 	algo="$(hash_algo)"
-	note "Backing up all /dev/mtdN partitions (read-only) + boot-cfg to $outdir ($algo)"
+	note "Backing up safe stock partitions mtd1..mtd11 + boot-cfg to $outdir ($algo) (skipping mtd0 <1 MiB BCH region)"
 	boot-cfg get_all > "$outdir/boot-cfg-get_all.txt"
 	cp /proc/mtd "$outdir/proc-mtd.txt"
 	: > "$outdir/checksums.${algo}"
 
-	for i in 0 1 2 3 4 5 6 7 8 9 10 11; do
+	# Skip mtd0 (<1 MiB stock-boot-lo uses Realtek 6-bit HW BCH and panics/hangs Stock Linux 3.10 if read from 0).
+	for i in 1 2 3 4 5 6 7 8 9 10 11; do
 		if [ -e "/dev/mtdblock${i}" ]; then
 			note "Reading mtdblock${i}..."
 			dd if="/dev/mtdblock${i}" of="$outdir/mtd${i}.bin" bs=65536 2>/dev/null || \

@@ -90,7 +90,7 @@ Verify any `.cr6c` file with:
 ## Fresh Install (Zero-UART Sealed Box via `rmdu-fwkit`)
 
 1. **Build from source** following [BUILD.md](BUILD.md) (outputs `openwrt-jrdu4311/bin/targets/rtl819x/rtl8197f/` or your copied binaries directory).
-2. **Install over Ethernet** (no UART required; detects factory VLAN 960 units, invokes `provision`, backs up `mtd0..mtd11` + `CFG` + `hw.bin`, verifies `v2r`/`BBT` zero bad-block remaps in Bank 2, flashes `ubi` + `kernel.cr6c`, flips `boot-cfg`, and verifies OpenWrt at `http://192.168.10.1`):
+2. **Install over Ethernet** (no UART required; detects factory VLAN 960 units, invokes `provision`, backs up `mtd1..mtd11` + `CFG` + `hw.bin` — skipping `mtd0` whose `< 1 MiB` HW-BCH region panics Stock Linux 3.10, verifies `v2r`/`BBT` zero bad-block remaps in Bank 2, flashes `ubi` + `kernel.cr6c`, flips `boot-cfg`, and verifies OpenWrt at `http://192.168.10.1`):
 
 ```sh
 ./rmdu-fwkit install-openwrt /path/to/binaries_dir
