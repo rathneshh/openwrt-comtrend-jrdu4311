@@ -55,7 +55,7 @@ git -C openwrt-ts7022 checkout 04eda804c5a7e84dae79017207c92f544c84e58d
 
 ## 3. Apply RTL8197F Overlay & JRDU4311 Topic Patches
 
-Dry-run first, then apply both the `openwrt-ts7022` target overlay (`openwrt-upstream.patch` + `openwrt/` tree) and all 6 JRDU4311 topic patches (`patches/01`..`06`):
+Dry-run first, then apply both the `openwrt-ts7022` target overlay (`openwrt-upstream.patch` + `openwrt/` tree) and all 7 JRDU4311 topic patches (`patches/01`..`07`):
 
 ```sh
 cd ~/jrdu4311-work/rmdu-owrt-release
@@ -74,6 +74,7 @@ Applying JRDU4311 patches...
   applied 04-rtl819x-image-sysupgrade-and-ubi.patch
   applied 05-rtl819x-add-jrdu-poe-ro.patch
   applied 06-rtl819x-add-luci-app-jrdu-poe.patch
+  applied 07-mtd-blktrans-guard-register-mtd-blktrans-devs.patch
 Done. Copy config/jrdu4311.diffconfig to .../openwrt-jrdu4311/.config and run 'make defconfig'.
 ```
 
@@ -151,6 +152,8 @@ make -j"$(nproc)" download
 make -j"$(nproc)"
 ```
 
+> **Note:** During package scanning, `make` prints harmless `WARNING: Makefile 'package/feeds/.../Makefile' has a dependency on '...', which does not exist` lines for optional packages whose extra feeds are intentionally omitted (`bmx7`, `olsrd`, `babeld`, `gst1-plugins-base` graphics/Wayland deps such as `libmesa`/`libwayland`/`libgraphene`). Only the pinned `packages` and `luci` feeds are required.
+
 If a parallel build hits an intermittent race, inspect the exact error with:
 
 ```sh
@@ -193,6 +196,8 @@ print(f"factory.ubi OK: {len(b)} bytes ({len(b)//131072} PEBs)")
 | `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-factory.ubi` | Initial Bank 2 UBI (`mtd7` `+0xA00000` / `ubi`) | `3,407,872` B (`26` PEBs, `0450ef01...cb9188d`) |
 | `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin` | LuCI / `sysupgrade` tar archive | `5,222,668` B (`6aaa7851...54758`) |
 | `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin` | UART / TFTP RAM-boot recovery image | `4,974,288` B (`b83ad501...527090`) |
+
+> **Note on fresh rebuild variance:** Clean from-scratch Ubuntu builds have been observed to emit `squashfs-kernel.cr6c` at `2,182,946` B (`+832` B compressed vs the Stage P2 reference above; exact compressed-stream delta unverified, `factory.ubi` unchanged at `3,407,872` B / `26` PEBs). Always verify your build using its own `sha256sums`, `mkcr6c.py verify` (`sum16 == 0`), and the `UBI#`/`UBI!` check above rather than comparing `kernel.cr6c` digests across environments.
 
 Copy the binaries into a standalone release directory (or pass `bin/targets/rtl819x/rtl8197f/` directly):
 

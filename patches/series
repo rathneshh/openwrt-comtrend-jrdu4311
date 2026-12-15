@@ -4,3 +4,4 @@
 04-rtl819x-image-sysupgrade-and-ubi.patch
 05-rtl819x-add-jrdu-poe-ro.patch
 06-rtl819x-add-luci-app-jrdu-poe.patch
+07-mtd-blktrans-guard-register-mtd-blktrans-devs.patch

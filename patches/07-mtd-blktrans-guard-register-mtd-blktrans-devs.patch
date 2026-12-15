@@ -1,0 +1,33 @@
+From: JRDU4311 Port <jrdu4311@local>
+Subject: [PATCH 7/7] rtl819x: guard register_mtd_blktrans_devs() when CONFIG_MTD_BLKDEVS is unset
+---
+diff --git a/target/linux/rtl819x/patches-6.18/740-mtd-blktrans-guard-register-mtd-blktrans-devs.patch b/target/linux/rtl819x/patches-6.18/740-mtd-blktrans-guard-register-mtd-blktrans-devs.patch
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/target/linux/rtl819x/patches-6.18/740-mtd-blktrans-guard-register-mtd-blktrans-devs.patch
+@@ -0,0 +1,24 @@
++From: JRDU4311 Port <jrdu4311@local>
++Subject: [PATCH] mtd: blktrans: provide inline stub for register_mtd_blktrans_devs when CONFIG_MTD_BLKDEVS=n
++
++OpenWrt generic hack 402 calls register_mtd_blktrans_devs() from
++drivers/mtd/mtdcore.c, but JRDU4311 enables CONFIG_MTD_UBI_BLOCK=y
++with CONFIG_MTD_BLOCK / CONFIG_MTD_BLKDEVS unset. Guard the declaration
++so mtdcore links cleanly without MTD_BLKDEVS.
++
++--- a/include/linux/mtd/blktrans.h
+++++ b/include/linux/mtd/blktrans.h
++@@ -76,7 +76,13 @@ extern int deregister_mtd_blktrans(struct mtd_blktrans_ops *tr);
++ extern int add_mtd_blktrans_dev(struct mtd_blktrans_dev *dev);
++ extern int del_mtd_blktrans_dev(struct mtd_blktrans_dev *dev);
++ extern int mtd_blktrans_cease_background(struct mtd_blktrans_dev *dev);
+++#ifdef CONFIG_MTD_BLKDEVS
++ extern void register_mtd_blktrans_devs(void);
+++#else
+++static inline void register_mtd_blktrans_devs(void)
+++{
+++}
+++#endif
++ 
++ /**
++  * module_mtd_blktrans() - Helper macro for registering a mtd blktrans driver

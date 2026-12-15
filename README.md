@@ -85,6 +85,8 @@ Verify any `.cr6c` file with:
 ./tools/mkcr6c.py verify openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c
 ```
 
+> Fresh from-scratch rebuilds apply `patches/01`..`07` and should be validated against their own `sha256sums`, `mkcr6c.py verify`, and `UBI#`/`UBI!` checks (`squashfs-kernel.cr6c` measured `+832` B at `2,182,946` B in clean Ubuntu rebuilds, with `factory.ubi` unchanged at `3,407,872` B).
+
 ---
 
 ## Fresh Install (Zero-UART Sealed Box via `rmdu-fwkit`)
