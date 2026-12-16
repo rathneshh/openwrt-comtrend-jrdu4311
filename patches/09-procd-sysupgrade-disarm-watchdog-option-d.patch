@@ -1,0 +1,103 @@
+From: JRDU4311 Port <jrdu4311@local>
+Subject: [PATCH 9/9] procd: disarm watchdog across sysupgrade stage2 (Option D)
+
+Tied to pinned package revision procd-2026.06.17~60fdbf00
+(60fdbf00e924fff0a510c4ec31c520d35e69bfe1). Magic-closes the watchdog after
+validation succeeds in procd sysupgrade(), re-arms if upgraded exec fails,
+and guards upgraded watchdog_init(0) on getenv("WDTFD").
+---
+diff --git a/package/system/procd/patches/100-sysupgrade-disarm-watchdog-option-d.patch b/package/system/procd/patches/100-sysupgrade-disarm-watchdog-option-d.patch
+new file mode 100644
+index 0000000..a73a608
+--- /dev/null
++++ b/package/system/procd/patches/100-sysupgrade-disarm-watchdog-option-d.patch
+@@ -0,0 +1,89 @@
++From: JRDU4311 Port <jrdu4311@local>
++Subject: [PATCH] procd: disarm watchdog across sysupgrade stage2 (Option D)
++
++Pinned to procd-2026.06.17~60fdbf00 (60fdbf00e924fff0a510c4ec31c520d35e69bfe1).
++
++On single-bank-OpenWrt devices like Comtrend JRDU4311 (Bank 2 mtd7 cr6c kernel),
++a watchdog reset mid-mtd7 erase/write halts the bootloader at <RealTek> and
++requires physical UART recovery.
++
++1. In procd's real sysupgrade() ubus handler (system.c), after all image
++   validation checks succeed and before service_stop_all() / execvp(upgraded),
++   disarm an active watchdog via magic-close ('V' + close), leaving WDTFD unset.
++   Validate-only paths (sysupgrade -T, ubus validate_firmware_image, or failed
++   validation inside sysupgrade()) return before reaching the disarm.
++   If sysupgrade_exec_upgraded() fails and returns to procd, re-arm the
++   watchdog immediately and restore the prior magicclose setting.
++2. In upgraded (upgraded/upgraded.c), only call watchdog_init(0) when WDTFD is
++   present in the environment so upgraded does not re-open /dev/watchdog after
++   procd disarmed it.
++3. Emit UART (/dev/console via inherited PID 1 stderr) breadcrumbs on disarm,
++   failure re-arm, and upgraded WDTFD-unset startup.
++
++--- a/system.c
+++++ b/system.c
++@@ -24,6 +24,7 @@
++ #include <fcntl.h>
++ #include <signal.h>
++ #include <unistd.h>
+++#include <stdio.h>
++ #include <stdlib.h>
++ 
++ #include <json-c/json_tokener.h>
++@@ -780,7 +781,8 @@ static int sysupgrade(struct ubus_context *ctx, struct ubus_object *obj,
++ 	};
++ 	struct blob_attr *validation[__VALIDATION_MAX];
++ 	struct blob_attr *tb[__SYSUPGRADE_MAX];
++-	bool valid, forceable, allow_backup;
+++	bool valid, forceable, allow_backup;
+++	bool wdt_was_active, prev_magicclose;
++ 	enum vjson_state ret = VJSON_ERROR;
++ 	char *err;
++ 
++@@ -822,6 +824,15 @@ static int sysupgrade(struct ubus_context *ctx, struct ubus_object *obj,
++ 		return UBUS_STATUS_NOT_SUPPORTED;
++ 	}
++ 
+++	wdt_was_active = (watchdog_fd() != NULL && !watchdog_get_stopped());
+++	prev_magicclose = watchdog_get_magicclose();
+++	if (wdt_was_active) {
+++		fprintf(stderr, "procd: sysupgrade disarming watchdog via magic-close\n");
+++		fflush(stderr);
+++		watchdog_set_magicclose(true);
+++		watchdog_set_stopped(true);
+++	}
+++
++ 	service_stop_all();
++ 
++ 	sysupgrade_exec_upgraded(blobmsg_get_string(tb[SYSUPGRADE_PREFIX]),
++@@ -831,6 +842,14 @@ static int sysupgrade(struct ubus_context *ctx, struct ubus_object *obj,
++ 				 tb[SYSUPGRADE_OPTIONS]);
++ 
++ 	/* sysupgrade_exec_upgraded() will never return unless something has gone wrong */
+++	if (wdt_was_active) {
+++		watchdog_set_magicclose(prev_magicclose);
+++		watchdog_set_stopped(false);
+++		fprintf(stderr, "procd: sysupgrade failed before upgraded, watchdog re-armed (fd=%s)\n",
+++			watchdog_fd() ? watchdog_fd() : "none");
+++		fflush(stderr);
+++	}
+++
++ 	return UBUS_STATUS_UNKNOWN_ERROR;
++ }
++ 
++--- a/upgraded/upgraded.c
+++++ b/upgraded/upgraded.c
++@@ -95,7 +95,12 @@ int main(int argc, char **argv)
++ 	}
++ 
++ 	uloop_init();
++-	watchdog_init(0);
+++	if (getenv("WDTFD")) {
+++		watchdog_init(0);
+++	} else {
+++		fprintf(stderr, "upgraded: WDTFD unset, leaving watchdog disarmed\n");
+++		fflush(stderr);
+++	}
++ 	sysupgrade(argv[1], argv[2]);
++ 
++ 	reboot(RB_AUTOBOOT);

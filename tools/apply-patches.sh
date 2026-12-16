@@ -93,14 +93,18 @@ fi
 }
 
 echo "Checking JRDU4311 patches in $OPENWRT_DIR..."
+set --
 while IFS= read -r line || [ -n "$line" ]; do
 	case "$line" in
 		""|\#*) continue ;;
 	esac
 	p="$PATCH_DIR/$line"
 	[ -f "$p" ] || { echo "Missing patch: $p" >&2; exit 1; }
-	git -C "$OPENWRT_DIR" apply --check "$p"
+	set -- "$@" "$p"
 done < "$SERIES_FILE"
+
+[ $# -gt 0 ] || { echo "No patches listed in $SERIES_FILE" >&2; exit 1; }
+cat "$@" | git -C "$OPENWRT_DIR" apply --check
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
 	echo "Check OK: all patches in patches/series apply cleanly."

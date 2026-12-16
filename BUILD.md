@@ -1,6 +1,6 @@
 # Building JRDU4311 OpenWrt from Scratch on Ubuntu (22.04 / 24.04)
 
-This guide builds OpenWrt (Linux `6.18.41`, Stage P2) for the **Comtrend / Jio JRDU4311** completely from scratch on **Ubuntu 22.04 LTS** or **Ubuntu 24.04 LTS**, producing a standalone binaries directory ready for `rmdu-fwkit install-openwrt <binaries_dir>`.
+This guide builds OpenWrt (Linux `6.18.41`, `v1.1.0` / Stage W1 + PoE UI polish) for the **Comtrend / Jio JRDU4311** completely from scratch on **Ubuntu 22.04 LTS** or **Ubuntu 24.04 LTS**, producing a standalone binaries directory ready for `rmdu-fwkit install-openwrt <binaries_dir>`.
 
 ---
 
@@ -55,7 +55,7 @@ git -C openwrt-ts7022 checkout 04eda804c5a7e84dae79017207c92f544c84e58d
 
 ## 3. Apply RTL8197F Overlay & JRDU4311 Topic Patches
 
-Dry-run first, then apply both the `openwrt-ts7022` target overlay (`openwrt-upstream.patch` + `openwrt/` tree) and all 7 JRDU4311 topic patches (`patches/01`..`07`):
+Dry-run first, then apply both the `openwrt-ts7022` target overlay (`openwrt-upstream.patch` + `openwrt/` tree) and all 9 JRDU4311 topic patches (`patches/01`..`09`):
 
 ```sh
 cd ~/jrdu4311-work/rmdu-owrt-release
@@ -75,6 +75,8 @@ Applying JRDU4311 patches...
   applied 05-rtl819x-add-jrdu-poe-ro.patch
   applied 06-rtl819x-add-luci-app-jrdu-poe.patch
   applied 07-mtd-blktrans-guard-register-mtd-blktrans-devs.patch
+  applied 08-rtl819x-add-hardware-watchdog.patch
+  applied 09-procd-sysupgrade-disarm-watchdog-option-d.patch
 Done. Copy config/jrdu4311.diffconfig to .../openwrt-jrdu4311/.config and run 'make defconfig'.
 ```
 

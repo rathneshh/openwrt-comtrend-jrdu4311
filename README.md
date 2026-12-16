@@ -1,4 +1,4 @@
-# OpenWrt for Comtrend JRDU4311 (Stage P2 Release)
+# OpenWrt for Comtrend JRDU4311 (v1.1.0 — Stage W1 + PoE UI Polish)
 
 Mainline-oriented OpenWrt (Linux 6.18.41) port for the **Comtrend / Jio JRDU4311** 8-port Gigabit PoE switch (RTL8197FH SoC, 64 MiB DDR2, 128 MiB Macronix MX35LF1GE4AB SPI-NAND, RTL8370MB-CG external switch, TI MSP430 reverse-PoE controller).
 
@@ -6,25 +6,26 @@ Mainline-oriented OpenWrt (Linux 6.18.41) port for the **Comtrend / Jio JRDU4311
 
 ---
 
-## Hardware & Verified Features (Stage P2)
+## Hardware & Verified Features (v1.1.0)
 
 - **SoC / Memory / Serial**: Realtek RTL8197FH (`mipsel_24kc`), 64 MiB DDR2, UART0 (`38400 8N1`).
 - **Networking (DSA)**: `eth0` conduit to RTL8370MB-CG (`0x6368`) external port 9 (`rtl8_4t` trailer tagging, RGMII, RLDP disabled) exposing `lan1`..`lan8` in `br-lan` (`192.168.10.1/24`, STP `forward_delay=4`), static MAC `02:4a:52:44:55:01`, `ethtool`, `iperf3`.
 - **Storage & Sysupgrade**: RTL8197F `spi-mem` PIO controller + mainline `spi-nand` (Macronix on-die 4-bit ECC) with **13/15 MTD partitions `read-only;`** — only `kernel` (`mtd7`, `cr6c`) and `ubi` (`mtd9`, 16 MiB SquashFS `ubiblock0_0` + UBIFS overlay) are writable. Warm reboot restores `0xB0[4]` (`ECC_EN=1`) on shutdown and ensures WDT `CDBR` is non-zero.
+- **Hardware Watchdog (`rtl819x-wdt`)**: RTL8197F SoC WDT (`0x18003118` `CDBR` + `0x1800311C` `WDTCNR`, verified `200 MHz` `lexraclk` divided to `500 kHz`, `33.554 s` max hardware timeout, `stop-on-probe`, `nowayout=false`, non-upstream DT compatible `realtek,rtl8197f-wdt`). Managed by `procd` (`30 s` timeout, `5 s` ping interval); live-verified across keepalive soak, magic-close disarm/re-arm, timed hardware reset (`OVSEL=7`, `8.08–9.09 s`), failed-validation armed check, and flashed Option D `sysupgrade` (`procd` magic-closes WDT after validation succeeds and `upgraded` leaves WDT disarmed when `WDTFD` is unset; post-disarm `execvp` failure re-arm path is code-review-only).
 - **LEDs**:
   - System LEDs: `green:status` (`GPIOE[5]`) and `red:status` (`GPIOF[1]`) wired to OpenWrt `diag.sh` aliases.
   - Front Port LEDs (`green:lan-1`..`green:lan-8`): `link`-only `netdev` trigger across all 8 front sockets (`1..8`).
 - **PoE Telemetry (Read-Only)**:
   - Bit-banged `i2c-gpio` (`i2c-poe`, open-drain `GPIOE[1]`/`GPIOE[2]`, `10 us` delay) to MSP430 (`0x48`).
   - `/usr/bin/jrdu-poe-ro`: strict 30-opcode v1 read-only whitelist (`0xB2 == 0xBB82` pre-check, `flock` serialization via `/var/lock/jrdu-poe-ro.lock`, `--json` schema v1, `status` & `all`).
-  - LuCI `Status -> Power / PoE` (`luci-app-jrdu-poe` + `jrdu.poe` `rpcd` plugin): manual-refresh read-only telemetry tables for MCU status and Reverse-PoE Input Sockets 1–7.
+  - LuCI `Status -> Power / PoE` (`luci-app-jrdu-poe` + `jrdu.poe` `rpcd` plugin): manual-refresh read-only telemetry tables for MCU status (including clean `Socket N (P<N-1>)` active-port label, `Active PoE-In Voltage` summary row, and factual `0 mV` `SYS_mV` annotation) and Reverse-PoE Input Sockets 1–7.
 
 ## Known Limitations & Safety Warnings
 
 - **Socket 8 (48 V PoE-Out) is always-on**: There is no MCU telemetry or software power switch for Socket 8; do not connect non-PoE hardware to Socket 8 expecting software shutoff.
-- **Socket 1–6 channel mapping**: `P6` -> `Socket 7` and `0xB1 = 0x06` are hardware-verified; `P0..P5` -> `Socket 1..6` mapping is inferred from sequential channel order.
+- **Socket channel mapping**: `P4` -> `Socket 5` and `P6` -> `Socket 7` are hardware-verified; remaining `P0..P3` / `P5` follow sequential channel order.
 - **No physical reset button**: `GPIOA[0]` shares `SPI_NAND_CK` and no reset switch is populated on the PCB; no reset button handler is registered.
-- **Hardware watchdog deferred**: SoC WDT runtime driver is deferred to Stage W1 (`reboot` uses WDT reset directly).
+- **Watchdog boot-status (`WDIOF_CARDRESET`)**: `boot2` clears `WDTCNR[20]` (`WatchDogIND`) before Linux boots, so Linux `bootstatus` always reports `0` (while `boot2` prints `Reboot Result from Watchdog Timeout!` on UART). `procd`'s post-disarm `execvp` failure re-arm path is code-review-only.
 - **Port LED mode**: Configured as `link`-only (`rtl8365mb` `.get_stats64` refreshes every 3 s).
 
 ---
@@ -85,7 +86,7 @@ Verify any `.cr6c` file with:
 ./tools/mkcr6c.py verify openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c
 ```
 
-> Fresh from-scratch rebuilds apply `patches/01`..`07` and should be validated against their own `sha256sums`, `mkcr6c.py verify`, and `UBI#`/`UBI!` checks (`squashfs-kernel.cr6c` measured `+832` B at `2,182,946` B in clean Ubuntu rebuilds, with `factory.ubi` unchanged at `3,407,872` B).
+> Fresh from-scratch rebuilds apply `patches/01`..`09` and should be validated against their own `sha256sums`, `mkcr6c.py verify`, and `UBI#`/`UBI!` checks (`v1.1.0` reference checksums will be updated after clean from-scratch Ubuntu rebuild verification).
 
 ---
 

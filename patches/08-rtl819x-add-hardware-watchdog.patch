@@ -1,0 +1,382 @@
+From: JRDU4311 Port <jrdu4311@local>
+Subject: [PATCH 8/9] rtl819x: add RTL8197F hardware watchdog driver, DT, and config
+
+Add RTL8197F hardware watchdog driver (rtl819x_wdt.c, CDBR 0x18003118 +
+WDTCNR 0x1800311C, 200 MHz lexraclk -> 500 kHz base, 33.554 s max hardware
+timeout, stop-on-probe, nowayout=false), Kconfig/Makefile patch
+743-watchdog-add-rtl819x-wdt.patch, DT nodes (lexraclk 200 MHz and
+watchdog@18003118 using non-upstream vendor-prefixed compatible
+"realtek,rtl8197f-wdt"), and rtl8197f/config-6.18 symbols
+(CONFIG_WATCHDOG_CORE=y, CONFIG_WATCHDOG_SYSFS=y, CONFIG_RTL819X_WDT=y,
+CONFIG_WATCHDOG_NOWAYOUT unset).
+---
+diff --git a/target/linux/rtl819x/dts/RTL8197F.dtsi b/target/linux/rtl819x/dts/RTL8197F.dtsi
+index bacffb2..2f2d17b 100644
+--- a/target/linux/rtl819x/dts/RTL8197F.dtsi
++++ b/target/linux/rtl819x/dts/RTL8197F.dtsi
+@@ -131,6 +131,28 @@
+ 		clock-frequency = <40000000>;
+ 	};
+ 
++	/*
++	 * Peripheral Lexra Bus (LX0) clock feeding CDBR / WDTCNR (0x18003118).
++	 * 200 MHz derived from stock plat_time_init (0x804e5580..0x804e55f4),
++	 * mtd4 outer timer init (0xa0500b80), and rtl819x-timer.c.
++	 */
++	lexraclk: lexraclk {
++		#clock-cells = <0>;
++		compatible = "fixed-clock";
++		clock-frequency = <200000000>;
++	};
++
++	/*
++	 * Watchdog Timer (CDBR 0x18003118 + WDTCNR 0x1800311C).
++	 * Uses non-upstream vendor-prefixed compatible "realtek,rtl8197f-wdt".
++	 */
++	wdt: watchdog@18003118 {
++		compatible = "realtek,rtl8197f-wdt";
++		reg = <0x18003118 0x8>;
++		clocks = <&lexraclk>;
++		status = "disabled";
++	};
++
+ 	/*
+ 	 * Контроллер PCIe.
+ 	 *
+diff --git a/target/linux/rtl819x/dts/rtl8197f_comtrend_jrdu4311.dts b/target/linux/rtl819x/dts/rtl8197f_comtrend_jrdu4311.dts
+index a3dc985..1e8e9d8 100644
+--- a/target/linux/rtl819x/dts/rtl8197f_comtrend_jrdu4311.dts
++++ b/target/linux/rtl819x/dts/rtl8197f_comtrend_jrdu4311.dts
+@@ -262,6 +262,11 @@
+ 	local-mac-address = [02 4a 52 44 55 01];
+ };
+ 
++/* SoC hardware watchdog (CDBR 0x18003118 + WDTCNR 0x1800311C, 200 MHz LX0). */
++&wdt {
++	status = "okay";
++};
++
+ /*
+  * Writable-NAND Stage S1: Generic spi-mem (realtek,rtl8197f-snand, PIO-only,
+  * 1S-1S-1S) + mainline spi-nand (Macronix MX35LF1GE4AB, on-die ECC).
+diff --git a/target/linux/rtl819x/files-6.18/drivers/watchdog/rtl819x_wdt.c b/target/linux/rtl819x/files-6.18/drivers/watchdog/rtl819x_wdt.c
+new file mode 100644
+index 0000000..17490c8
+--- /dev/null
++++ b/target/linux/rtl819x/files-6.18/drivers/watchdog/rtl819x_wdt.c
+@@ -0,0 +1,262 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Realtek RTL819x / RTL8197F SoC hardware watchdog driver
++ *
++ * Register layout derived from rendered RTL8197FH datasheet pages 261-263
++ * (Section 13.2.8 Table 178 CDBR 0x18003118, Section 13.2.9 Table 179 WDTCNR
++ * 0x1800311C):
++ *   +0x00 CDBR   : [31:16] DivFactor N (2..65535; 0 and 1 disable base clock),
++ *                  Base_clock = System_clock (LX0) / N.
++ *   +0x04 WDTCNR : [31:24] WDTE (0xA5 stops WDT; any other value enables WDT),
++ *                  [23]    WDTCLR (write 1 to clear 24-bit up-counter),
++ *                  [22:21] OVSEL[1:0] (lower 2 bits of 4-bit OVSEL),
++ *                  [20]    WatchDogIND (1 = WDT reset occurred, W1C),
++ *                  [19]    NRFRstType (NOR reset command type, unused = 0),
++ *                  [18:17] OVSEL[3:2] (upper 2 bits of 4-bit OVSEL; 0..9 ->
++ *                          2^15 .. 2^24 CDBR base-clock ticks).
++ *
++ * Note: DT compatible "realtek,rtl8197f-wdt" is vendor-prefixed non-upstream.
++ * Always writes full 32-bit values to WDTCNR (never read-modify-writes WDTCNR)
++ * to avoid corrupting write-only WDTE[31:24] or W1C WatchDogIND[20].
++ */
++
++#ifndef RTL819X_WDT_HOST_TEST
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/io.h>
++#include <linux/math.h>
++#include <linux/math64.h>
++#include <linux/minmax.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/watchdog.h>
++#endif
++
++#define RTL819X_WDT_REG_CDBR		0x00
++#define RTL819X_WDT_REG_WDTCNR		0x04
++
++#define RTL819X_CDBR_MIN_DIV		2UL
++#define RTL819X_CDBR_MAX_DIV		0xffffUL
++#define RTL819X_WDT_TARGET_BASE_HZ	500000UL
++
++#define RTL819X_WDTCNR_STOP_MAGIC	(0xa5U << 24)
++#define RTL819X_WDTCNR_ENABLE_VAL	0x00000000U
++#define RTL819X_WDTCNR_WDTCLR		BIT(23)
++#define RTL819X_WDTCNR_IND		BIT(20)
++
++#define RTL819X_WDT_MAX_OVSEL		9U
++#define RTL819X_WDT_DEFAULT_TIMEOUT	30U
++
++static inline u32 rtl819x_wdt_ovsel_to_bits(unsigned int ovsel)
++{
++	return ((ovsel & 0x3U) << 21) | (((ovsel >> 2) & 0x3U) << 17);
++}
++
++static inline unsigned int rtl819x_wdt_ovsel_timeout_ms(unsigned int ovsel,
++							unsigned long base_hz)
++{
++	u64 ticks = 1ULL << (15U + ovsel);
++
++	return (unsigned int)div_u64(ticks * 1000ULL, base_hz);
++}
++
++/*
++ * Ceiling selection: return the smallest OVSEL in 0..9 whose hardware timeout
++ * (2^(15 + ovsel) / base_hz) is >= req_ms, so hardware never fires early.
++ */
++static inline unsigned int rtl819x_wdt_select_ovsel(unsigned int req_ms,
++						    unsigned long base_hz)
++{
++	u64 target = (u64)req_ms * (u64)base_hz;
++	unsigned int ovsel;
++
++	for (ovsel = 0; ovsel < RTL819X_WDT_MAX_OVSEL; ovsel++) {
++		u64 cap = (1ULL << (15U + ovsel)) * 1000ULL;
++
++		if (cap >= target)
++			return ovsel;
++	}
++
++	return RTL819X_WDT_MAX_OVSEL;
++}
++
++#ifndef RTL819X_WDT_HOST_TEST
++
++struct rtl819x_wdt {
++	struct watchdog_device wdd;
++	void __iomem *base;
++	struct clk *clk;
++	unsigned long base_hz;
++	u32 cdbr_val;
++	unsigned int ovsel;
++	u32 ovsel_bits;
++};
++
++static int rtl819x_wdt_start(struct watchdog_device *wdd)
++{
++	struct rtl819x_wdt *priv = watchdog_get_drvdata(wdd);
++	u64 req_ms64 = (u64)wdd->timeout * 1000ULL;
++	unsigned int hw_req_ms = (req_ms64 > wdd->max_hw_heartbeat_ms) ?
++				 wdd->max_hw_heartbeat_ms :
++				 (unsigned int)req_ms64;
++
++	priv->ovsel = rtl819x_wdt_select_ovsel(hw_req_ms, priv->base_hz);
++	priv->ovsel_bits = rtl819x_wdt_ovsel_to_bits(priv->ovsel);
++
++	writel(priv->cdbr_val, priv->base + RTL819X_WDT_REG_CDBR);
++	writel(RTL819X_WDTCNR_ENABLE_VAL | RTL819X_WDTCNR_WDTCLR |
++	       priv->ovsel_bits, priv->base + RTL819X_WDT_REG_WDTCNR);
++
++	return 0;
++}
++
++static int rtl819x_wdt_stop(struct watchdog_device *wdd)
++{
++	struct rtl819x_wdt *priv = watchdog_get_drvdata(wdd);
++
++	/* Full 32-bit write with bit 20 = 0 so W1C WatchDogIND is untouched. */
++	writel(RTL819X_WDTCNR_STOP_MAGIC | priv->ovsel_bits,
++	       priv->base + RTL819X_WDT_REG_WDTCNR);
++
++	return 0;
++}
++
++static int rtl819x_wdt_ping(struct watchdog_device *wdd)
++{
++	struct rtl819x_wdt *priv = watchdog_get_drvdata(wdd);
++
++	writel(RTL819X_WDTCNR_ENABLE_VAL | RTL819X_WDTCNR_WDTCLR |
++	       priv->ovsel_bits, priv->base + RTL819X_WDT_REG_WDTCNR);
++
++	return 0;
++}
++
++static int rtl819x_wdt_set_timeout(struct watchdog_device *wdd,
++				   unsigned int timeout)
++{
++	struct rtl819x_wdt *priv = watchdog_get_drvdata(wdd);
++	u64 req_ms64 = (u64)timeout * 1000ULL;
++	unsigned int hw_req_ms = (req_ms64 > wdd->max_hw_heartbeat_ms) ?
++				 wdd->max_hw_heartbeat_ms :
++				 (unsigned int)req_ms64;
++
++	priv->ovsel = rtl819x_wdt_select_ovsel(hw_req_ms, priv->base_hz);
++	priv->ovsel_bits = rtl819x_wdt_ovsel_to_bits(priv->ovsel);
++	wdd->timeout = timeout;
++
++	if (watchdog_hw_running(wdd)) {
++		writel(RTL819X_WDTCNR_ENABLE_VAL | RTL819X_WDTCNR_WDTCLR |
++		       priv->ovsel_bits, priv->base + RTL819X_WDT_REG_WDTCNR);
++	}
++
++	return 0;
++}
++
++static const struct watchdog_info rtl819x_wdt_info = {
++	.identity = "Realtek RTL819x Watchdog",
++	.options = WDIOF_KEEPALIVEPING | WDIOF_SETTIMEOUT |
++		   WDIOF_MAGICCLOSE | WDIOF_CARDRESET,
++};
++
++static const struct watchdog_ops rtl819x_wdt_ops = {
++	.owner = THIS_MODULE,
++	.start = rtl819x_wdt_start,
++	.stop = rtl819x_wdt_stop,
++	.ping = rtl819x_wdt_ping,
++	.set_timeout = rtl819x_wdt_set_timeout,
++};
++
++static int rtl819x_wdt_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct rtl819x_wdt *priv;
++	unsigned long clk_rate, div;
++	unsigned int max_hw_ms;
++	u32 raw_wdtcnr;
++
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	priv->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(priv->base))
++		return PTR_ERR(priv->base);
++
++	priv->clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(priv->clk))
++		return dev_err_probe(dev, PTR_ERR(priv->clk),
++				     "failed to get watchdog clock\n");
++
++	clk_rate = clk_get_rate(priv->clk);
++	if (!clk_rate)
++		return dev_err_probe(dev, -EINVAL, "watchdog clock rate is 0\n");
++
++	div = DIV_ROUND_CLOSEST(clk_rate, RTL819X_WDT_TARGET_BASE_HZ);
++	if (div < RTL819X_CDBR_MIN_DIV || div > RTL819X_CDBR_MAX_DIV)
++		return dev_err_probe(dev, -EINVAL,
++				     "invalid CDBR divider %lu for clk %lu Hz\n",
++				     div, clk_rate);
++
++	priv->base_hz = clk_rate / div;
++	if (!priv->base_hz)
++		return dev_err_probe(dev, -EINVAL, "invalid base_hz 0\n");
++
++	priv->cdbr_val = (u32)(div << 16);
++	max_hw_ms = rtl819x_wdt_ovsel_timeout_ms(RTL819X_WDT_MAX_OVSEL,
++						 priv->base_hz);
++	if (!max_hw_ms)
++		return dev_err_probe(dev, -EINVAL, "invalid max_hw_ms 0\n");
++
++	/*
++	 * Read raw WDTCNR once, latch WatchDogIND (bit 20), then disarm the WDT
++	 * and clear W1C WatchDogIND in probe() so each boot reports fresh state.
++	 */
++	raw_wdtcnr = readl(priv->base + RTL819X_WDT_REG_WDTCNR);
++	if (raw_wdtcnr & RTL819X_WDTCNR_IND)
++		priv->wdd.bootstatus = WDIOF_CARDRESET;
++
++	writel(RTL819X_WDTCNR_STOP_MAGIC | RTL819X_WDTCNR_IND,
++	       priv->base + RTL819X_WDT_REG_WDTCNR);
++	writel(priv->cdbr_val, priv->base + RTL819X_WDT_REG_CDBR);
++
++	dev_info(dev,
++		 "raw WDTCNR=0x%08x (WatchDogIND=%u), clk=%lu Hz, CDBR=0x%08x (N=%lu, base=%lu Hz, max_hw=%u ms)\n",
++		 raw_wdtcnr, !!(raw_wdtcnr & RTL819X_WDTCNR_IND),
++		 clk_rate, priv->cdbr_val, div, priv->base_hz, max_hw_ms);
++
++	priv->wdd.info = &rtl819x_wdt_info;
++	priv->wdd.ops = &rtl819x_wdt_ops;
++	priv->wdd.parent = dev;
++	priv->wdd.min_timeout = 1;
++	priv->wdd.timeout = RTL819X_WDT_DEFAULT_TIMEOUT;
++	priv->wdd.max_hw_heartbeat_ms = max_hw_ms;
++
++	watchdog_set_drvdata(&priv->wdd, priv);
++	watchdog_init_timeout(&priv->wdd, 0, dev);
++	rtl819x_wdt_set_timeout(&priv->wdd, priv->wdd.timeout);
++	watchdog_set_nowayout(&priv->wdd, WATCHDOG_NOWAYOUT);
++	watchdog_stop_on_reboot(&priv->wdd);
++
++	return devm_watchdog_register_device(dev, &priv->wdd);
++}
++
++static const struct of_device_id rtl819x_wdt_of_match[] = {
++	{ .compatible = "realtek,rtl8197f-wdt" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, rtl819x_wdt_of_match);
++
++static struct platform_driver rtl819x_wdt_driver = {
++	.probe = rtl819x_wdt_probe,
++	.driver = {
++		.name = "rtl819x-wdt",
++		.of_match_table = rtl819x_wdt_of_match,
++	},
++};
++module_platform_driver(rtl819x_wdt_driver);
++
++MODULE_DESCRIPTION("Realtek RTL819x / RTL8197F hardware watchdog driver");
++MODULE_LICENSE("GPL");
++
++#endif /* !RTL819X_WDT_HOST_TEST */
+diff --git a/target/linux/rtl819x/patches-6.18/743-watchdog-add-rtl819x-wdt.patch b/target/linux/rtl819x/patches-6.18/743-watchdog-add-rtl819x-wdt.patch
+new file mode 100644
+index 0000000..14a4af4
+--- /dev/null
++++ b/target/linux/rtl819x/patches-6.18/743-watchdog-add-rtl819x-wdt.patch
+@@ -0,0 +1,34 @@
++From: JRDU4311 Port <jrdu4311@local>
++Subject: [PATCH] watchdog: add Realtek RTL819x / RTL8197F hardware watchdog (CONFIG_RTL819X_WDT)
++
++Wire target/linux/rtl819x/files-6.18/drivers/watchdog/rtl819x_wdt.c into
++drivers/watchdog/{Kconfig,Makefile}. Uses vendor-prefixed non-upstream DT
++compatible "realtek,rtl8197f-wdt".
++
++--- a/drivers/watchdog/Kconfig
+++++ b/drivers/watchdog/Kconfig
++@@ -1809,6 +1809,14 @@
++ 
++ # MIPS Architecture
++ 
+++config RTL819X_WDT
+++	tristate "Realtek RTL819x/RTL8197F hardware watchdog"
+++	depends on REALTEK || COMPILE_TEST
+++	select WATCHDOG_CORE
+++	help
+++	  Hardware driver for the built-in watchdog timer (CDBR 0x18003118 +
+++	  WDTCNR 0x1800311C) on Realtek RTL819x / RTL8197F SoCs.
+++
++ config ATH79_WDT
++ 	tristate "Atheros AR71XX/AR724X/AR913X hardware watchdog"
++ 	depends on ATH79 || (ARM && COMPILE_TEST)
++--- a/drivers/watchdog/Makefile
+++++ b/drivers/watchdog/Makefile
++@@ -167,6 +167,7 @@
++ obj-$(CONFIG_XILINX_WINDOW_WATCHDOG) += xilinx_wwdt.o
++ 
++ # MIPS Architecture
+++obj-$(CONFIG_RTL819X_WDT) += rtl819x_wdt.o
++ obj-$(CONFIG_ATH79_WDT) += ath79_wdt.o
++ obj-$(CONFIG_BCM47XX_WDT) += bcm47xx_wdt.o
++ obj-$(CONFIG_RC32434_WDT) += rc32434_wdt.o
+diff --git a/target/linux/rtl819x/rtl8197f/config-6.18 b/target/linux/rtl819x/rtl8197f/config-6.18
+index 05addff..c2f7838 100644
+--- a/target/linux/rtl819x/rtl8197f/config-6.18
++++ b/target/linux/rtl819x/rtl8197f/config-6.18
+@@ -297,3 +297,8 @@ CONFIG_I2C_CHARDEV=y
+ CONFIG_I2C_ALGOBIT=y
+ CONFIG_I2C_GPIO=y
+ CONFIG_LEDS_GPIO=y
++# Stage W1: RTL8197F hardware watchdog (0x18003118 CDBR + 0x1800311C WDTCNR)
++CONFIG_WATCHDOG_CORE=y
++CONFIG_WATCHDOG_SYSFS=y
++# CONFIG_WATCHDOG_NOWAYOUT is not set
++CONFIG_RTL819X_WDT=y

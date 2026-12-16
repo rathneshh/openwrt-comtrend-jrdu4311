@@ -5,3 +5,5 @@
 05-rtl819x-add-jrdu-poe-ro.patch
 06-rtl819x-add-luci-app-jrdu-poe.patch
 07-mtd-blktrans-guard-register-mtd-blktrans-devs.patch
+08-rtl819x-add-hardware-watchdog.patch
+09-procd-sysupgrade-disarm-watchdog-option-d.patch

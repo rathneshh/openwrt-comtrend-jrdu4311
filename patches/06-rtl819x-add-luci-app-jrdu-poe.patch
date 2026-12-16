@@ -1,4 +1,9 @@
-Subject: [PATCH 6/6] rtl819x: add luci-app-jrdu-poe read-only Status -> Power / PoE page
+From: JRDU4311 Port <jrdu4311@local>
+Subject: [PATCH 6/9] rtl819x: add luci-app-jrdu-poe read-only Status -> Power / PoE page
+
+Add read-only LuCI Status -> Power / PoE page and jrdu.poe rpcd backend
+(v1.1.0 UI polish: clean Socket N (P<N-1>) active-port label, Active PoE-In
+Voltage summary row, and factual 0 mV SYS_mV annotation).
 ---
 diff --git a/package/luci/luci-app-jrdu-poe/Makefile b/package/luci/luci-app-jrdu-poe/Makefile
 new file mode 100644
@@ -153,10 +158,10 @@ index 0000000..456814c
 +}
 diff --git a/package/luci/luci-app-jrdu-poe/files/www/luci-static/resources/view/status/poe.js b/package/luci/luci-app-jrdu-poe/files/www/luci-static/resources/view/status/poe.js
 new file mode 100644
-index 0000000..a04d0d3
+index 0000000..95449eb
 --- /dev/null
 +++ b/package/luci/luci-app-jrdu-poe/files/www/luci-static/resources/view/status/poe.js
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,268 @@
 +'use strict';
 +'require dom';
 +'require rpc';
@@ -203,13 +208,37 @@ index 0000000..a04d0d3
 +		: '-';
 +
 +	if (typeof mcu.active_port === 'number' && mcu.active_port >= 1 && mcu.active_port <= 7) {
-+		const note = (mcu.active_port === 7)
-+			? _('verified on hardware')
-+			: _('[INFERRED] P0..P5 mapping');
-+		return _('Socket %d (%s, %s)').format(mcu.active_port, rawStr, note);
++		return E('span', {
++			'title': _('Mapping confirmed on Sockets 5 and 7 (raw %s)').format(rawStr)
++		}, [
++			_('Socket %d (P%d)').format(mcu.active_port, mcu.active_port - 1)
++		]);
 +	}
 +
-+	return _('None / Other (%s)').format(rawStr);
++	return E('span', {
++		'title': _('No active PoE-In socket (raw %s)').format(rawStr)
++	}, [ _('None') ]);
++}
++
++function formatActivePortVoltage(data) {
++	if (!data || !Array.isArray(data.sockets))
++		return '—';
++
++	const m = data.mcu;
++	let active = data.sockets.find(function(s) {
++		return s && s.active === true;
++	});
++
++	if (!active && m && typeof m.active_port === 'number' && m.active_port >= 1 && m.active_port <= 7) {
++		active = data.sockets.find(function(s) {
++			return s && s.socket === m.active_port;
++		});
++	}
++
++	if (!active || typeof active.mv !== 'number' || !Number.isFinite(active.mv))
++		return '—';
++
++	return formatMvVolts(active.mv);
 +}
 +
 +function formatCounter(val) {
@@ -259,9 +288,12 @@ index 0000000..a04d0d3
 +		const intervalStr = (typeof m.supply_interval_s === 'number' && Number.isFinite(m.supply_interval_s))
 +			? ('%d s'.format(m.supply_interval_s))
 +			: '-';
-+		const sysMvStr = (typeof m.sys_mv === 'number' && Number.isFinite(m.sys_mv))
-+			? ('%d mV'.format(m.sys_mv))
-+			: '-';
++		let sysMvStr = '-';
++		if (typeof m.sys_mv === 'number' && Number.isFinite(m.sys_mv)) {
++			sysMvStr = (m.sys_mv === 0)
++				? _('0 mV (stock firmware also reports 0 on this revision)')
++				: formatMvVolts(m.sys_mv);
++		}
 +
 +		return [
 +			[ _('MCU PartNum'), m.partnum || '-' ],
@@ -269,6 +301,7 @@ index 0000000..a04d0d3
 +			[ _('MCU Manufacturer'), m.manufacturer || '-' ],
 +			[ _('Board Temperature'), tempStr ],
 +			[ _('Active PoE-In Port'), formatActivePort(m) ],
++			[ _('Active PoE-In Voltage'), formatActivePortVoltage(data) ],
 +			[ _('PowerGood'), m.power_good || '-' ],
 +			[ _('Supply Change Interval'), intervalStr ],
 +			[ _('System Voltage (SYS_mV)'), sysMvStr ],
@@ -384,7 +417,7 @@ index 0000000..a04d0d3
 +				E('h3', {}, [ _('Front Sockets 1–7 (Reverse-PoE Input)') ]),
 +				sockTable,
 +				E('p', { 'class': 'cbi-value-description', 'style': 'margin-top:8px' }, [
-+					_('Note: Socket 8 (48 V PoE-Out) has no MCU telemetry or software switch. Socket 7 (P6) mapping is hardware-verified; Sockets 1–6 (P0–P5) are inferred from sequential channel ordering. Duration values are raw 16-bit MCU counters.')
++					_('Note: Socket 8 (48 V PoE-Out) has no MCU telemetry or software switch. Channel mapping is confirmed on Sockets 5 (P4) and 7 (P6). Duration values are raw 16-bit MCU counters.')
 +				])
 +			])
 +		]);
