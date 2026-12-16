@@ -1,0 +1,214 @@
+From db61b074ec3a50bb7ef74290037dcd229eb5164a Mon Sep 17 00:00:00 2001
+From: JRDU4311 Port <jrdu4311@local>
+Date: Wed, 16 Dec 2026 21:06:48 +0530
+Subject: [PATCH 49/50] rtl819x: add rtl8365mb hardware port mirroring (999c)
+
+---
+ .../999c-rtl819x-dsa-rtl8365mb-mirror.patch   | 195 ++++++++++++++++++
+ 1 file changed, 195 insertions(+)
+ create mode 100644 target/linux/rtl819x/patches-6.18/999c-rtl819x-dsa-rtl8365mb-mirror.patch
+
+diff --git a/target/linux/rtl819x/patches-6.18/999c-rtl819x-dsa-rtl8365mb-mirror.patch b/target/linux/rtl819x/patches-6.18/999c-rtl819x-dsa-rtl8365mb-mirror.patch
+new file mode 100644
+index 0000000..9e6156f
+--- /dev/null
++++ b/target/linux/rtl819x/patches-6.18/999c-rtl819x-dsa-rtl8365mb-mirror.patch
+@@ -0,0 +1,195 @@
++From: JRDU4311 Port <jrdu4311@local>
++Subject: [PATCH] net: dsa: realtek: rtl8365mb: add hardware port mirroring
++
++Implement .port_mirror_add and .port_mirror_del on RTL8365MB/RTL8370MB
++switches using the port-based mirror control register (0x121C) and
++shared source port mask register (0x12FB).
++---
++diff --git a/drivers/net/dsa/realtek/rtl8365mb_main.c b/drivers/net/dsa/realtek/rtl8365mb_main.c
++index 6e1eb8d..c876be2 100644
++--- a/drivers/net/dsa/realtek/rtl8365mb_main.c
+++++ b/drivers/net/dsa/realtek/rtl8365mb_main.c
++@@ -374,6 +374,15 @@
++ #define   RTL8365MB_LED_OP_MODE_SERIAL_MASK	0x0003
++ #define RTL8365MB_LED_GRP_ENABLE_EXT_REG	0x1B33
++ 
+++/* Port mirroring registers (RTL8367C/RTL8370MB) */
+++#define RTL8365MB_MIRROR_CTRL_REG		0x121C
+++#define   RTL8365MB_MIRROR_SRC_PORT_MASK	GENMASK(3, 0)
+++#define   RTL8365MB_MIRROR_MON_PORT_MASK	GENMASK(7, 4)
+++#define   RTL8365MB_MIRROR_RX_EN		BIT(9)
+++#define   RTL8365MB_MIRROR_TX_EN		BIT(10)
+++#define RTL8365MB_MIRROR_MASK_REG		0x12FB
+++#define   RTL8365MB_MIRROR_MASK_MASK		GENMASK(10, 0)
+++
++ /* Stock /proc/comtrend/LED1..8 -> rtl8367c_setAsicForceLed:
++  * value 2 (SDK string LED_FORCE_OFF) = steady ON on JRDU4311,
++  * value 3 (SDK string LED_FORCE_ON)  = OFF on JRDU4311
++@@ -923,6 +932,9 @@ struct rtl8365mb {
++ 	struct rtl8365mb_port ports[RTL8365MB_MAX_NUM_PORTS];
++ 	struct phylink_pcs pcs;
++ 	bool sds_supported;
+++	int mirror_monitor;
+++	u16 mirror_rx_mask;
+++	u16 mirror_tx_mask;
++ #if IS_ENABLED(CONFIG_NET_DSA_REALTEK_RTL8365MB_LEDS)
++ 	struct rtl8365mb_jrdu4311_led jrdu4311_leds[RTL8365MB_JRDU4311_NUM_LEDS];
++ 	u16 jrdu4311_led_shadow[3];
++@@ -3553,6 +3565,15 @@ static int rtl8365mb_setup(struct dsa_switch *ds)
++ 		goto out_teardown_stats;
++ 	}
++ 
+++	mb->mirror_monitor = -1;
+++	mb->mirror_rx_mask = 0;
+++	mb->mirror_tx_mask = 0;
+++	ret = regmap_write(priv->map, RTL8365MB_MIRROR_CTRL_REG, 0);
+++	if (!ret)
+++		ret = regmap_write(priv->map, RTL8365MB_MIRROR_MASK_REG, 0);
+++	if (ret)
+++		goto out_teardown_leds;
+++
++ 	if (mb->chip_info->chip_id == 0x6368) {
++ 		static const u16 regs[] = {
++ 			0x13C5, 0x13C3, 0x13C4, 0x1DC1,
++@@ -3584,6 +3605,9 @@ static int rtl8365mb_setup(struct dsa_switch *ds)
++ 
++ 	return 0;
++ 
+++out_teardown_leds:
+++	rtl8365mb_jrdu4311_leds_teardown(priv);
+++
++ out_teardown_stats:
++ 	rtl8365mb_stats_teardown(priv);
++ 
++@@ -3598,6 +3622,8 @@ static void rtl8365mb_teardown(struct dsa_switch *ds)
++ {
++ 	struct realtek_priv *priv = ds->priv;
++ 
+++	regmap_write(priv->map, RTL8365MB_MIRROR_CTRL_REG, 0);
+++	regmap_write(priv->map, RTL8365MB_MIRROR_MASK_REG, 0);
++ 	rtl8365mb_jrdu4311_leds_teardown(priv);
++ 	rtl8365mb_stats_teardown(priv);
++ 	rtl8365mb_irq_teardown(priv);
++@@ -3674,6 +3700,113 @@ static int rtl8365mb_detect(struct realtek_priv *priv)
++ 	return 0;
++ }
++ 
+++static int rtl8365mb_mirror_apply(struct realtek_priv *priv, int monitor,
+++				  u16 rx_mask, u16 tx_mask)
+++{
+++	u16 combined = rx_mask | tx_mask;
+++	u32 ctrl = 0;
+++	int ret;
+++
+++	if (!combined) {
+++		ret = regmap_write(priv->map, RTL8365MB_MIRROR_CTRL_REG, 0);
+++		if (ret)
+++			return ret;
+++		return regmap_write(priv->map, RTL8365MB_MIRROR_MASK_REG, 0);
+++	}
+++
+++	ctrl = FIELD_PREP(RTL8365MB_MIRROR_SRC_PORT_MASK, __ffs(combined)) |
+++	       FIELD_PREP(RTL8365MB_MIRROR_MON_PORT_MASK, monitor);
+++	if (rx_mask)
+++		ctrl |= RTL8365MB_MIRROR_RX_EN;
+++	if (tx_mask)
+++		ctrl |= RTL8365MB_MIRROR_TX_EN;
+++
+++	ret = regmap_update_bits(priv->map, RTL8365MB_MIRROR_MASK_REG,
+++				 RTL8365MB_MIRROR_MASK_MASK, combined);
+++	if (ret)
+++		return ret;
+++
+++	return regmap_write(priv->map, RTL8365MB_MIRROR_CTRL_REG, ctrl);
+++}
+++
+++static int rtl8365mb_port_mirror_add(struct dsa_switch *ds, int port,
+++				     struct dsa_mall_mirror_tc_entry *mirror,
+++				     bool ingress,
+++				     struct netlink_ext_ack *extack)
+++{
+++	struct realtek_priv *priv = ds->priv;
+++	struct rtl8365mb *mb = priv->chip_data;
+++	int mon = mirror->to_local_port;
+++	u16 new_rx = mb->mirror_rx_mask;
+++	u16 new_tx = mb->mirror_tx_mask;
+++	int ret;
+++
+++	if (dsa_is_cpu_port(ds, port) || dsa_is_cpu_port(ds, mon)) {
+++		NL_SET_ERR_MSG_MOD(extack,
+++				   "Mirroring to or from CPU port is not supported");
+++		return -EOPNOTSUPP;
+++	}
+++
+++	if (port == mon) {
+++		NL_SET_ERR_MSG_MOD(extack, "Cannot mirror a port to itself");
+++		return -EOPNOTSUPP;
+++	}
+++
+++	if (port < 0 || port >= RTL8365MB_MAX_NUM_PORTS ||
+++	    mon < 0 || mon >= RTL8365MB_MAX_NUM_PORTS)
+++		return -EINVAL;
+++
+++	if (mb->mirror_monitor >= 0 && mb->mirror_monitor != mon) {
+++		NL_SET_ERR_MSG_MOD(extack,
+++				   "Only one mirror destination port is supported");
+++		return -EOPNOTSUPP;
+++	}
+++
+++	if (ingress)
+++		new_rx |= BIT(port);
+++	else
+++		new_tx |= BIT(port);
+++
+++	if (new_rx && new_tx && new_rx != new_tx) {
+++		NL_SET_ERR_MSG_MOD(extack,
+++				   "Switch shares a single source port mask for RX and TX mirroring");
+++		return -EOPNOTSUPP;
+++	}
+++
+++	ret = rtl8365mb_mirror_apply(priv, mon, new_rx, new_tx);
+++	if (ret)
+++		return ret;
+++
+++	mb->mirror_monitor = mon;
+++	mb->mirror_rx_mask = new_rx;
+++	mb->mirror_tx_mask = new_tx;
+++	return 0;
+++}
+++
+++static void rtl8365mb_port_mirror_del(struct dsa_switch *ds, int port,
+++				      struct dsa_mall_mirror_tc_entry *mirror)
+++{
+++	struct realtek_priv *priv = ds->priv;
+++	struct rtl8365mb *mb = priv->chip_data;
+++	u16 new_rx = mb->mirror_rx_mask;
+++	u16 new_tx = mb->mirror_tx_mask;
+++
+++	if (port < 0 || port >= RTL8365MB_MAX_NUM_PORTS)
+++		return;
+++
+++	if (mirror->ingress)
+++		new_rx &= ~BIT(port);
+++	else
+++		new_tx &= ~BIT(port);
+++
+++	if (!rtl8365mb_mirror_apply(priv, mb->mirror_monitor, new_rx, new_tx)) {
+++		mb->mirror_rx_mask = new_rx;
+++		mb->mirror_tx_mask = new_tx;
+++		if (!new_rx && !new_tx)
+++			mb->mirror_monitor = -1;
+++	}
+++}
+++
++ static const struct phylink_mac_ops rtl8365mb_phylink_mac_ops = {
++ 	.mac_select_pcs = rtl8365mb_phylink_mac_select_pcs,
++ 	.mac_config = rtl8365mb_phylink_mac_config,
++@@ -3701,6 +3834,8 @@ static const struct dsa_switch_ops rtl8365mb_switch_ops = {
++ 	.port_vlan_add = rtl8365mb_port_vlan_add,
++ 	.port_vlan_del = rtl8365mb_port_vlan_del,
++ 	.port_vlan_filtering = rtl8365mb_port_vlan_filtering,
+++	.port_mirror_add = rtl8365mb_port_mirror_add,
+++	.port_mirror_del = rtl8365mb_port_mirror_del,
++ 	.get_strings = rtl8365mb_get_strings,
++ 	.get_ethtool_stats = rtl8365mb_get_ethtool_stats,
++ 	.get_sset_count = rtl8365mb_get_sset_count,
+-- 
+2.53.0
+

@@ -1,0 +1,415 @@
+From 7e14dccbd30c77438262698e7aa033d4deb661fb Mon Sep 17 00:00:00 2001
+From: JRDU4311 Port <jrdu4311@local>
+Date: Wed, 16 Dec 2026 22:11:04 +0530
+Subject: [PATCH 51/51] rtl819x: add rtl8365mb hardware LAG / trunking (999e)
+
+---
+ .../999e-rtl819x-dsa-rtl8365mb-lag.patch      | 396 ++++++++++++++++++
+ 1 file changed, 396 insertions(+)
+ create mode 100644 target/linux/rtl819x/patches-6.18/999e-rtl819x-dsa-rtl8365mb-lag.patch
+
+diff --git a/target/linux/rtl819x/patches-6.18/999e-rtl819x-dsa-rtl8365mb-lag.patch b/target/linux/rtl819x/patches-6.18/999e-rtl819x-dsa-rtl8365mb-lag.patch
+new file mode 100644
+index 0000000..2dfee51
+--- /dev/null
++++ b/target/linux/rtl819x/patches-6.18/999e-rtl819x-dsa-rtl8365mb-lag.patch
+@@ -0,0 +1,396 @@
++From: JRDU4311 Port <jrdu4311@local>
++Subject: [PATCH] net: dsa: realtek: rtl8365mb: add hardware LAG / trunking
++
++Implement .port_lag_join, .port_lag_leave, and .port_lag_change on
++RTL8365MB/RTL8370MB switches with ds->num_lag_ids = 1 in User mode
++(0x08CF[8] = 1, 0x08D0 bank nibble, 16-bucket hash table 0x08D2/0x08D3).
++
++Supports 1 active hardware LAG in Bank 0 (lan1..lan4) or Bank 1
++(lan5..lan8), up to 4 members, hash-based modes (802.3ad / balance-xor)
++with L2/L23/L34 hashes, LAG-peer isolation exclusion, and FDB fast-age
++on link failover/leave.
++---
++diff --git a/drivers/net/dsa/realtek/rtl8365mb_main.c b/drivers/net/dsa/realtek/rtl8365mb_main.c
++index dab5ceb..b3b39f4 100644
++--- a/drivers/net/dsa/realtek/rtl8365mb_main.c
+++++ b/drivers/net/dsa/realtek/rtl8365mb_main.c
++@@ -400,6 +400,21 @@
++ #define RTL8365MB_EGR_BW_RATE_H_REG(_p)		((_p) * 2 + 0x038D)
++ #define   RTL8365MB_EGR_BW_RATE_H_MASK		GENMASK(2, 0)
++ 
+++/* Hardware LAG / Trunking registers (RTL8367C/RTL8370MB) */
+++#define RTL8365MB_TRUNK_CTRL_REG		0x08CF
+++#define   RTL8365MB_TRUNK_HASH_MASK		GENMASK(6, 0)
+++#define   RTL8365MB_TRUNK_FLOOD_SEP		BIT(7)
+++#define   RTL8365MB_TRUNK_MODE_USER		BIT(8)
+++#define RTL8365MB_TRUNK_GROUP_REG		0x08D0
+++#define   RTL8365MB_TRUNK_GRP0_MASK		GENMASK(3, 0)
+++#define   RTL8365MB_TRUNK_GRP1_MASK		GENMASK(7, 4)
+++#define RTL8365MB_TRUNK_HASH_TBL0_REG		0x08D2
+++#define RTL8365MB_TRUNK_HASH_TBL1_REG		0x08D3
+++/* [INFERRED] RTL8367C hash select bits: SPA(0) SMAC(1) DMAC(2) SIP(3) DIP(4) SPORT(5) DPORT(6) */
+++#define RTL8365MB_TRUNK_HASH_L2			0x06U
+++#define RTL8365MB_TRUNK_HASH_L23		0x1EU
+++#define RTL8365MB_TRUNK_HASH_L34		0x78U
+++
++ /* Stock /proc/comtrend/LED1..8 -> rtl8367c_setAsicForceLed:
++  * value 2 (SDK string LED_FORCE_OFF) = steady ON on JRDU4311,
++  * value 3 (SDK string LED_FORCE_ON)  = OFF on JRDU4311
++@@ -953,6 +968,12 @@ struct rtl8365mb {
++ 	u16 mirror_rx_mask;
++ 	u16 mirror_tx_mask;
++ 	u16 tbf_active_mask;
+++	struct net_device *lag_dev;
+++	int lag_bank;
+++	u8 lag_member_mask;
+++	u8 lag_tx_mask;
+++	u8 lag_hash_sel;
+++	enum netdev_lag_hash lag_hash_type;
++ #if IS_ENABLED(CONFIG_NET_DSA_REALTEK_RTL8365MB_LEDS)
++ 	struct rtl8365mb_jrdu4311_led jrdu4311_leds[RTL8365MB_JRDU4311_NUM_LEDS];
++ 	u16 jrdu4311_led_shadow[3];
++@@ -3587,6 +3608,21 @@ static int rtl8365mb_setup(struct dsa_switch *ds)
++ 	mb->mirror_rx_mask = 0;
++ 	mb->mirror_tx_mask = 0;
++ 	mb->tbf_active_mask = 0;
+++	mb->lag_dev = NULL;
+++	mb->lag_bank = -1;
+++	mb->lag_member_mask = 0;
+++	mb->lag_tx_mask = 0;
+++	mb->lag_hash_sel = 0;
+++	ds->num_lag_ids = 1;
+++	ret = regmap_write(priv->map, RTL8365MB_TRUNK_GROUP_REG, 0);
+++	if (!ret)
+++		ret = regmap_write(priv->map, RTL8365MB_TRUNK_CTRL_REG, 0);
+++	if (!ret)
+++		ret = regmap_write(priv->map, RTL8365MB_TRUNK_HASH_TBL0_REG, 0);
+++	if (!ret)
+++		ret = regmap_write(priv->map, RTL8365MB_TRUNK_HASH_TBL1_REG, 0);
+++	if (ret)
+++		goto out_teardown_leds;
++ 	ret = regmap_write(priv->map, RTL8365MB_MIRROR_CTRL_REG, 0);
++ 	if (!ret)
++ 		ret = regmap_write(priv->map, RTL8365MB_MIRROR_MASK_REG, 0);
++@@ -3664,6 +3700,10 @@ static void rtl8365mb_teardown(struct dsa_switch *ds)
++ 
++ 	regmap_write(priv->map, RTL8365MB_MIRROR_CTRL_REG, 0);
++ 	regmap_write(priv->map, RTL8365MB_MIRROR_MASK_REG, 0);
+++	regmap_write(priv->map, RTL8365MB_TRUNK_GROUP_REG, 0);
+++	regmap_write(priv->map, RTL8365MB_TRUNK_CTRL_REG, 0);
+++	regmap_write(priv->map, RTL8365MB_TRUNK_HASH_TBL0_REG, 0);
+++	regmap_write(priv->map, RTL8365MB_TRUNK_HASH_TBL1_REG, 0);
++ 	rtl8365mb_jrdu4311_leds_teardown(priv);
++ 	rtl8365mb_stats_teardown(priv);
++ 	rtl8365mb_irq_teardown(priv);
++@@ -3971,6 +4011,290 @@ static int rtl8365mb_port_setup_tc(struct dsa_switch *ds, int port,
++ 	}
++ }
++ 
+++static int rtl8365mb_lag_hash_to_hw(enum netdev_lag_hash hash_type, u8 *sel_out)
+++{
+++	switch (hash_type) {
+++	case NETDEV_LAG_HASH_L2:
+++		*sel_out = RTL8365MB_TRUNK_HASH_L2;
+++		return 0;
+++	case NETDEV_LAG_HASH_L23:
+++		*sel_out = RTL8365MB_TRUNK_HASH_L23;
+++		return 0;
+++	case NETDEV_LAG_HASH_L34:
+++		*sel_out = RTL8365MB_TRUNK_HASH_L34;
+++		return 0;
+++	default:
+++		return -EOPNOTSUPP;
+++	}
+++}
+++
+++static void rtl8365mb_lag_build_buckets(u8 member_mask, u8 tx_mask,
+++					u16 *tbl0_out, u16 *tbl1_out)
+++{
+++	u8 active = tx_mask ? tx_mask : member_mask;
+++	u8 ports[4];
+++	unsigned int count = 0;
+++	u16 tbl0 = 0, tbl1 = 0;
+++	unsigned int i;
+++
+++	if (!active) {
+++		*tbl0_out = 0;
+++		*tbl1_out = 0;
+++		return;
+++	}
+++
+++	if (!tx_mask) {
+++		ports[0] = (u8)__ffs(member_mask);
+++		count = 1;
+++	} else {
+++		for (i = 0; i < 4; i++) {
+++			if (active & BIT(i))
+++				ports[count++] = (u8)i;
+++		}
+++	}
+++
+++	for (i = 0; i < 16; i++) {
+++		u16 slot = ports[i % count] & 0x3U;
+++		if (i < 8)
+++			tbl0 |= slot << (i * 2);
+++		else
+++			tbl1 |= slot << ((i - 8) * 2);
+++	}
+++
+++	*tbl0_out = tbl0;
+++	*tbl1_out = tbl1;
+++}
+++
+++static int rtl8365mb_lag_apply(struct realtek_priv *priv, int bank,
+++			       u8 member_mask, u8 tx_mask, u8 hash_sel)
+++{
+++	u32 grp_val = 0, ctrl_val = 0;
+++	u16 tbl0 = 0, tbl1 = 0;
+++	int ret;
+++
+++	if (!member_mask || bank < 0) {
+++		ret = regmap_write(priv->map, RTL8365MB_TRUNK_GROUP_REG, 0);
+++		if (!ret)
+++			ret = regmap_write(priv->map, RTL8365MB_TRUNK_CTRL_REG, 0);
+++		if (!ret)
+++			ret = regmap_write(priv->map, RTL8365MB_TRUNK_HASH_TBL0_REG, 0);
+++		if (!ret)
+++			ret = regmap_write(priv->map, RTL8365MB_TRUNK_HASH_TBL1_REG, 0);
+++		if (!ret)
+++			dev_info(priv->dev, "rtl8365mb: LAG cleared (08D0=0000 08CF=0000)\n");
+++		return ret;
+++	}
+++
+++	grp_val = ((u32)(member_mask & 0xFU)) << (bank * 4);
+++	ctrl_val = RTL8365MB_TRUNK_MODE_USER | (hash_sel & RTL8365MB_TRUNK_HASH_MASK);
+++	rtl8365mb_lag_build_buckets(member_mask, tx_mask, &tbl0, &tbl1);
+++
+++	ret = regmap_write(priv->map, RTL8365MB_TRUNK_HASH_TBL0_REG, tbl0);
+++	if (ret)
+++		return ret;
+++	ret = regmap_write(priv->map, RTL8365MB_TRUNK_HASH_TBL1_REG, tbl1);
+++	if (ret)
+++		return ret;
+++	ret = regmap_write(priv->map, RTL8365MB_TRUNK_CTRL_REG, ctrl_val);
+++	if (ret)
+++		return ret;
+++	ret = regmap_write(priv->map, RTL8365MB_TRUNK_GROUP_REG, grp_val);
+++	if (ret)
+++		return ret;
+++
+++	dev_info(priv->dev,
+++		 "rtl8365mb: LAG bank=%d members=0x%x tx=0x%x 08D0=%04x 08CF=%04x 08D2=%04x 08D3=%04x\n",
+++		 bank, member_mask, tx_mask, grp_val, ctrl_val, tbl0, tbl1);
+++	return 0;
+++}
+++
+++static void rtl8365mb_lag_exclude_peer_isolation(struct dsa_switch *ds)
+++{
+++	struct realtek_priv *priv = ds->priv;
+++	struct rtl8365mb *mb = priv->chip_data;
+++	u32 full_mask;
+++	int p;
+++
+++	if (mb->lag_bank < 0 || !mb->lag_member_mask)
+++		return;
+++
+++	full_mask = ((u32)mb->lag_member_mask) << (mb->lag_bank * 4);
+++	for (p = 0; p < 8; p++) {
+++		u32 peers;
+++		if (!(full_mask & BIT(p)))
+++			continue;
+++		peers = full_mask & ~BIT(p);
+++		if (peers)
+++			priv->ops->port_remove_isolation(priv, p, peers);
+++	}
+++}
+++
+++static int rtl8365mb_port_bridge_join(struct dsa_switch *ds, int port,
+++				      struct dsa_bridge bridge,
+++				      bool *tx_forward_offload,
+++				      struct netlink_ext_ack *extack)
+++{
+++	int ret;
+++
+++	ret = rtl83xx_port_bridge_join(ds, port, bridge, tx_forward_offload, extack);
+++	if (!ret)
+++		rtl8365mb_lag_exclude_peer_isolation(ds);
+++	return ret;
+++}
+++
+++static void rtl8365mb_port_bridge_leave(struct dsa_switch *ds, int port,
+++					struct dsa_bridge bridge)
+++{
+++	rtl83xx_port_bridge_leave(ds, port, bridge);
+++	rtl8365mb_lag_exclude_peer_isolation(ds);
+++}
+++
+++static int rtl8365mb_port_lag_join(struct dsa_switch *ds, int port,
+++				   struct dsa_lag lag,
+++				   struct netdev_lag_upper_info *info,
+++				   struct netlink_ext_ack *extack)
+++{
+++	struct realtek_priv *priv = ds->priv;
+++	struct rtl8365mb *mb = priv->chip_data;
+++	int bank;
+++	u8 bit, hash_sel = 0, new_members;
+++	int ret;
+++
+++	if (dsa_is_cpu_port(ds, port) || port < 0 || port >= 8) {
+++		NL_SET_ERR_MSG_MOD(extack, "LAG offload supported only on user ports 0..7");
+++		return -EOPNOTSUPP;
+++	}
+++
+++	if (!lag.id) {
+++		dev_info(priv->dev, "rtl8365mb: LAG port %d rejected (max 1 hardware LAG) -> software fallback\n", port);
+++		NL_SET_ERR_MSG_MOD(extack, "Only one hardware LAG group is supported");
+++		return -EOPNOTSUPP;
+++	}
+++
+++	if (!info || info->tx_type != NETDEV_LAG_TX_TYPE_HASH) {
+++		dev_info(priv->dev, "rtl8365mb: LAG port %d rejected (unsupported tx_type=%d) -> software fallback\n",
+++			 port, info ? (int)info->tx_type : -1);
+++		NL_SET_ERR_MSG_MOD(extack, "Only hash-based LAG modes (802.3ad / balance-xor) are supported");
+++		return -EOPNOTSUPP;
+++	}
+++
+++	if (rtl8365mb_lag_hash_to_hw(info->hash_type, &hash_sel)) {
+++		dev_info(priv->dev, "rtl8365mb: LAG port %d rejected (unsupported hash_type=%d) -> software fallback\n",
+++			 port, (int)info->hash_type);
+++		NL_SET_ERR_MSG_MOD(extack, "Unsupported LAG hash type (use layer2, layer2+3, or layer3+4)");
+++		return -EOPNOTSUPP;
+++	}
+++
+++	bank = port / 4;
+++	bit = BIT(port % 4);
+++
+++	if (mb->lag_dev && mb->lag_dev != lag.dev) {
+++		dev_info(priv->dev, "rtl8365mb: LAG port %d rejected (second concurrent LAG) -> software fallback\n", port);
+++		NL_SET_ERR_MSG_MOD(extack, "Only one active hardware LAG is supported");
+++		return -EOPNOTSUPP;
+++	}
+++
+++	if (mb->lag_bank >= 0 && mb->lag_bank != bank) {
+++		dev_info(priv->dev, "rtl8365mb: LAG port %d rejected (cross-bank: active bank=%d, port bank=%d) -> software fallback\n",
+++			 port, mb->lag_bank, bank);
+++		NL_SET_ERR_MSG_MOD(extack, "RTL8370MB LAG members must all be within lan1-lan4 or within lan5-lan8");
+++		return -EOPNOTSUPP;
+++	}
+++
+++	if (mb->lag_dev && mb->lag_hash_type != info->hash_type) {
+++		dev_info(priv->dev, "rtl8365mb: LAG port %d rejected (hash mismatch) -> software fallback\n", port);
+++		NL_SET_ERR_MSG_MOD(extack, "LAG member hash type mismatches active LAG");
+++		return -EOPNOTSUPP;
+++	}
+++
+++	new_members = mb->lag_member_mask | bit;
+++	ret = rtl8365mb_lag_apply(priv, bank, new_members, mb->lag_tx_mask, hash_sel);
+++	if (ret)
+++		return ret;
+++
+++	mb->lag_dev = lag.dev;
+++	mb->lag_bank = bank;
+++	mb->lag_member_mask = new_members;
+++	mb->lag_hash_sel = hash_sel;
+++	mb->lag_hash_type = info->hash_type;
+++
+++	rtl8365mb_lag_exclude_peer_isolation(ds);
+++	return 0;
+++}
+++
+++static int rtl8365mb_port_lag_leave(struct dsa_switch *ds, int port,
+++				    struct dsa_lag lag)
+++{
+++	struct realtek_priv *priv = ds->priv;
+++	struct rtl8365mb *mb = priv->chip_data;
+++	u8 bit, new_members, new_tx;
+++	int bank;
+++	int ret;
+++
+++	if (dsa_is_cpu_port(ds, port) || port < 0 || port >= 8)
+++		return 0;
+++	if (!mb->lag_dev || mb->lag_dev != lag.dev)
+++		return 0;
+++
+++	bank = port / 4;
+++	if (bank != mb->lag_bank)
+++		return 0;
+++
+++	bit = BIT(port % 4);
+++	new_members = mb->lag_member_mask & ~bit;
+++	new_tx = mb->lag_tx_mask & ~bit;
+++
+++	ret = rtl8365mb_lag_apply(priv, new_members ? bank : -1,
+++				  new_members, new_tx, mb->lag_hash_sel);
+++	if (ret)
+++		return ret;
+++
+++	mb->lag_member_mask = new_members;
+++	mb->lag_tx_mask = new_tx;
+++	if (!new_members) {
+++		mb->lag_dev = NULL;
+++		mb->lag_bank = -1;
+++		mb->lag_hash_sel = 0;
+++	}
+++
+++	rtl83xx_port_fast_age(ds, port);
+++	return 0;
+++}
+++
+++static int rtl8365mb_port_lag_change(struct dsa_switch *ds, int port)
+++{
+++	struct realtek_priv *priv = ds->priv;
+++	struct rtl8365mb *mb = priv->chip_data;
+++	struct dsa_port *dp = dsa_to_port(ds, port);
+++	u8 bit, new_tx;
+++	bool lost_tx;
+++	int ret;
+++
+++	if (dsa_is_cpu_port(ds, port) || port < 0 || port >= 8)
+++		return 0;
+++	if (!mb->lag_dev || !dp || !dp->lag || dp->lag->dev != mb->lag_dev)
+++		return 0;
+++	if (port / 4 != mb->lag_bank)
+++		return 0;
+++
+++	bit = BIT(port % 4);
+++	new_tx = dp->lag_tx_enabled ? (mb->lag_tx_mask | bit) :
+++				      (mb->lag_tx_mask & ~bit);
+++	if (new_tx == mb->lag_tx_mask)
+++		return 0;
+++
+++	lost_tx = !!(mb->lag_tx_mask & bit) && !(new_tx & bit);
+++	ret = rtl8365mb_lag_apply(priv, mb->lag_bank, mb->lag_member_mask,
+++				  new_tx, mb->lag_hash_sel);
+++	if (ret)
+++		return ret;
+++
+++	mb->lag_tx_mask = new_tx;
+++	if (lost_tx)
+++		rtl83xx_port_fast_age(ds, port);
+++	return 0;
+++}
+++
++ static const struct phylink_mac_ops rtl8365mb_phylink_mac_ops = {
++ 	.mac_select_pcs = rtl8365mb_phylink_mac_select_pcs,
++ 	.mac_config = rtl8365mb_phylink_mac_config,
++@@ -3984,8 +4308,8 @@ static const struct dsa_switch_ops rtl8365mb_switch_ops = {
++ 	.setup = rtl8365mb_setup,
++ 	.teardown = rtl8365mb_teardown,
++ 	.phylink_get_caps = rtl8365mb_phylink_get_caps,
++-	.port_bridge_join = rtl83xx_port_bridge_join,
++-	.port_bridge_leave = rtl83xx_port_bridge_leave,
+++	.port_bridge_join = rtl8365mb_port_bridge_join,
+++	.port_bridge_leave = rtl8365mb_port_bridge_leave,
++ 	.port_pre_bridge_flags = rtl8365mb_port_pre_bridge_flags,
++ 	.port_bridge_flags = rtl83xx_port_bridge_flags,
++ 	.port_stp_state_set = rtl8365mb_port_stp_state_set,
++@@ -4003,6 +4327,9 @@ static const struct dsa_switch_ops rtl8365mb_switch_ops = {
++ 	.port_policer_add = rtl8365mb_port_policer_add,
++ 	.port_policer_del = rtl8365mb_port_policer_del,
++ 	.port_setup_tc = rtl8365mb_port_setup_tc,
+++	.port_lag_join = rtl8365mb_port_lag_join,
+++	.port_lag_leave = rtl8365mb_port_lag_leave,
+++	.port_lag_change = rtl8365mb_port_lag_change,
++ 	.get_strings = rtl8365mb_get_strings,
++ 	.get_ethtool_stats = rtl8365mb_get_ethtool_stats,
++ 	.get_sset_count = rtl8365mb_get_sset_count,
+-- 
+2.53.0
+

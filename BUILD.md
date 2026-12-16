@@ -1,6 +1,6 @@
 # Building JRDU4311 OpenWrt from Scratch on Ubuntu (22.04 / 24.04)
 
-This guide builds OpenWrt (Linux `6.18.41`, `v1.1.0` / Stage W1 + PoE UI polish) for the **Comtrend / Jio JRDU4311** completely from scratch on **Ubuntu 22.04 LTS** or **Ubuntu 24.04 LTS**, producing a standalone binaries directory ready for `rmdu-fwkit install-openwrt <binaries_dir>`.
+This guide builds OpenWrt (Linux `6.18.41`, `v1.2.0-prep` — Factory MAC, RTL8370MB Switch Offload, & LuCI Switch Features) for the **Comtrend / Jio JRDU4311** completely from scratch on **Ubuntu 22.04 LTS** or **Ubuntu 24.04 LTS**, producing a standalone binaries directory ready for `rmdu-fwkit install-openwrt <binaries_dir>`.
 
 ---
 
@@ -55,7 +55,7 @@ git -C openwrt-ts7022 checkout 04eda804c5a7e84dae79017207c92f544c84e58d
 
 ## 3. Apply RTL8197F Overlay & JRDU4311 Topic Patches
 
-Dry-run first, then apply both the `openwrt-ts7022` target overlay (`openwrt-upstream.patch` + `openwrt/` tree) and all 9 JRDU4311 topic patches (`patches/01`..`09`):
+Dry-run first, then apply both the `openwrt-ts7022` target overlay (`openwrt-upstream.patch` + `openwrt/` tree) and all 15 JRDU4311 topic patches (`patches/01`..`15`):
 
 ```sh
 cd ~/jrdu4311-work/rmdu-owrt-release
@@ -77,6 +77,12 @@ Applying JRDU4311 patches...
   applied 07-mtd-blktrans-guard-register-mtd-blktrans-devs.patch
   applied 08-rtl819x-add-hardware-watchdog.patch
   applied 09-procd-sysupgrade-disarm-watchdog-option-d.patch
+  applied 10-rtl819x-add-jrdu-mac-ro-and-preinit-hook.patch
+  applied 11-rtl819x-dsa-rtl8365mb-mirror.patch
+  applied 12-rtl819x-dsa-rtl8365mb-rate-limit.patch
+  applied 13-rtl819x-dsa-rtl8365mb-lag.patch
+  applied 14-rtl819x-add-jrdu-switch.patch
+  applied 15-rtl819x-add-luci-app-jrdu-switch.patch
 Done. Copy config/jrdu4311.diffconfig to .../openwrt-jrdu4311/.config and run 'make defconfig'.
 ```
 
@@ -123,10 +129,10 @@ make defconfig
 Verify critical configuration lines in `.config`:
 
 ```sh
-grep -E '^(CONFIG_TARGET_rtl819x_rtl8197f_DEVICE_comtrend_jrdu4311|CONFIG_PACKAGE_jrdu-poe-ro|CONFIG_PACKAGE_luci-app-jrdu-poe|CONFIG_PACKAGE_luci|CONFIG_PACKAGE_iperf3)=' .config
+grep -E '^(CONFIG_TARGET_rtl819x_rtl8197f_DEVICE_comtrend_jrdu4311|CONFIG_PACKAGE_jrdu-mac-ro|CONFIG_PACKAGE_jrdu-poe-ro|CONFIG_PACKAGE_luci-app-jrdu-poe|CONFIG_PACKAGE_jrdu-switch|CONFIG_PACKAGE_luci-app-jrdu-switch|CONFIG_PACKAGE_tc-tiny|CONFIG_PACKAGE_ip-tiny|CONFIG_PACKAGE_kmod-bonding|CONFIG_PACKAGE_luci|CONFIG_PACKAGE_iperf3)=' .config
 ```
 
-Expected: all five symbols set to `=y`.
+Expected: all eleven symbols set to `=y`.
 
 ---
 
@@ -200,7 +206,7 @@ print(f"factory.ubi OK: {len(b)} bytes ({len(b)//131072} PEBs)")
 | `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin` | LuCI / `sysupgrade` tar archive | `5,222,675` B (`ef71d939...33febd9c68`) |
 | `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin` | UART / TFTP RAM-boot recovery image | `4,977,360` B (`19e8713a...5e569d977d`) |
 
-> **Note on clean rebuild verification:** Reference sizes and SHA-256 digests above are from a verified clean from-scratch Ubuntu build applying `patches/01`..`09` (including Patch `07` `07-mtd-blktrans-guard-register-mtd-blktrans-devs.patch`). Always verify your build using its own `sha256sums`, `mkcr6c.py verify` (`sum16 == 0`), and the `UBI#`/`UBI!` check above, as timestamps or host compression variance can alter exact digests across build environments.
+> **Note on clean rebuild verification:** Reference sizes and SHA-256 digests above are from the verified `v1.1.0` clean from-scratch Ubuntu build (`patches/01`..`09`) and will be updated for `v1.2.0` (`patches/01`..`15`) after the clean `v1.2.0` build passes. Always verify your build using its own `sha256sums`, `mkcr6c.py verify` (`sum16 == 0`), and the `UBI#`/`UBI!` check above, as timestamps or host compression variance can alter exact digests across build environments.
 
 Copy the binaries into a standalone release directory (or pass `bin/targets/rtl819x/rtl8197f/` directly):
 

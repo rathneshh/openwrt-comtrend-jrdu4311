@@ -7,3 +7,9 @@
 07-mtd-blktrans-guard-register-mtd-blktrans-devs.patch
 08-rtl819x-add-hardware-watchdog.patch
 09-procd-sysupgrade-disarm-watchdog-option-d.patch
+10-rtl819x-add-jrdu-mac-ro-and-preinit-hook.patch
+11-rtl819x-dsa-rtl8365mb-mirror.patch
+12-rtl819x-dsa-rtl8365mb-rate-limit.patch
+13-rtl819x-dsa-rtl8365mb-lag.patch
+14-rtl819x-add-jrdu-switch.patch
+15-rtl819x-add-luci-app-jrdu-switch.patch

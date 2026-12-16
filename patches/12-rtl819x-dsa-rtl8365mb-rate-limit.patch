@@ -1,0 +1,248 @@
+From db888f5d93a0a70d7c87a5a072464d60815ff001 Mon Sep 17 00:00:00 2001
+From: JRDU4311 Port <jrdu4311@local>
+Date: Wed, 16 Dec 2026 21:06:48 +0530
+Subject: [PATCH 50/50] rtl819x: add rtl8365mb ingress policing and egress TBF
+ shaping (999d)
+
+---
+ ...99d-rtl819x-dsa-rtl8365mb-rate-limit.patch | 228 ++++++++++++++++++
+ 1 file changed, 228 insertions(+)
+ create mode 100644 target/linux/rtl819x/patches-6.18/999d-rtl819x-dsa-rtl8365mb-rate-limit.patch
+
+diff --git a/target/linux/rtl819x/patches-6.18/999d-rtl819x-dsa-rtl8365mb-rate-limit.patch b/target/linux/rtl819x/patches-6.18/999d-rtl819x-dsa-rtl8365mb-rate-limit.patch
+new file mode 100644
+index 0000000..fe5f527
+--- /dev/null
++++ b/target/linux/rtl819x/patches-6.18/999d-rtl819x-dsa-rtl8365mb-rate-limit.patch
+@@ -0,0 +1,228 @@
++From: JRDU4311 Port <jrdu4311@local>
++Subject: [PATCH] net: dsa: realtek: rtl8365mb: add ingress policing and egress TBF shaping
++
++Implement .port_policer_add/.port_policer_del (ingress bandwidth control
++at port*0x20 + 0x0E..0x10) and .port_setup_tc TC_SETUP_QDISC_TBF (egress
++bandwidth control at port*2 + 0x038C..0x038D, global IFG 0x0300[0]) on
++RTL8365MB/RTL8370MB switches.
++---
++diff --git a/drivers/net/dsa/realtek/rtl8365mb_main.c b/drivers/net/dsa/realtek/rtl8365mb_main.c
++index c876be2..98cdd39 100644
++--- a/drivers/net/dsa/realtek/rtl8365mb_main.c
+++++ b/drivers/net/dsa/realtek/rtl8365mb_main.c
++@@ -103,7 +103,9 @@
++ #include <linux/regmap.h>
++ #include <linux/if_bridge.h>
++ #include <linux/if_vlan.h>
+++#include <linux/math64.h>
++ #include <linux/phylink.h>
+++#include <net/pkt_cls.h>
++ 
++ #include "realtek.h"
++ #include "realtek-smi.h"
++@@ -383,6 +385,21 @@
++ #define RTL8365MB_MIRROR_MASK_REG		0x12FB
++ #define   RTL8365MB_MIRROR_MASK_MASK		GENMASK(10, 0)
++ 
+++/* Per-port ingress & egress bandwidth control registers (8 kbps units) */
+++#define RTL8365MB_BW_RATE_MIN			1U
+++#define RTL8365MB_BW_RATE_MAX			0x7FFFFU
+++#define RTL8365MB_IGR_BW_CTRL_REG(_p)		((_p) * 0x20 + 0x0E)
+++#define   RTL8365MB_IGR_BW_IFG_EN		BIT(10)
+++#define   RTL8365MB_IGR_BW_FC_EN		BIT(11)
+++#define RTL8365MB_IGR_BW_RATE_L_REG(_p)		((_p) * 0x20 + 0x0F)
+++#define RTL8365MB_IGR_BW_RATE_H_REG(_p)		((_p) * 0x20 + 0x10)
+++#define   RTL8365MB_IGR_BW_RATE_H_MASK		GENMASK(2, 0)
+++#define RTL8365MB_EGR_BW_IFG_REG		0x0300
+++#define   RTL8365MB_EGR_BW_IFG_EN		BIT(0)
+++#define RTL8365MB_EGR_BW_RATE_L_REG(_p)		((_p) * 2 + 0x038C)
+++#define RTL8365MB_EGR_BW_RATE_H_REG(_p)		((_p) * 2 + 0x038D)
+++#define   RTL8365MB_EGR_BW_RATE_H_MASK		GENMASK(2, 0)
+++
++ /* Stock /proc/comtrend/LED1..8 -> rtl8367c_setAsicForceLed:
++  * value 2 (SDK string LED_FORCE_OFF) = steady ON on JRDU4311,
++  * value 3 (SDK string LED_FORCE_ON)  = OFF on JRDU4311
++@@ -935,6 +952,7 @@ struct rtl8365mb {
++ 	int mirror_monitor;
++ 	u16 mirror_rx_mask;
++ 	u16 mirror_tx_mask;
+++	u16 tbf_active_mask;
++ #if IS_ENABLED(CONFIG_NET_DSA_REALTEK_RTL8365MB_LEDS)
++ 	struct rtl8365mb_jrdu4311_led jrdu4311_leds[RTL8365MB_JRDU4311_NUM_LEDS];
++ 	u16 jrdu4311_led_shadow[3];
++@@ -3568,12 +3586,34 @@ static int rtl8365mb_setup(struct dsa_switch *ds)
++ 	mb->mirror_monitor = -1;
++ 	mb->mirror_rx_mask = 0;
++ 	mb->mirror_tx_mask = 0;
+++	mb->tbf_active_mask = 0;
++ 	ret = regmap_write(priv->map, RTL8365MB_MIRROR_CTRL_REG, 0);
++ 	if (!ret)
++ 		ret = regmap_write(priv->map, RTL8365MB_MIRROR_MASK_REG, 0);
++ 	if (ret)
++ 		goto out_teardown_leds;
++ 
+++	/* Reset user-port ingress/egress bandwidth limiters to unlimited */
+++	for (int i = 0; i < RTL8365MB_MAX_NUM_PORTS; i++) {
+++		if (!dsa_is_user_port(ds, i))
+++			continue;
+++		ret = regmap_write(priv->map, RTL8365MB_IGR_BW_RATE_L_REG(i),
+++				   RTL8365MB_BW_RATE_MAX & 0xFFFFU);
+++		if (!ret)
+++			ret = regmap_update_bits(priv->map, RTL8365MB_IGR_BW_RATE_H_REG(i),
+++						 RTL8365MB_IGR_BW_RATE_H_MASK,
+++						 RTL8365MB_BW_RATE_MAX >> 16);
+++		if (!ret)
+++			ret = regmap_write(priv->map, RTL8365MB_EGR_BW_RATE_L_REG(i),
+++					   RTL8365MB_BW_RATE_MAX & 0xFFFFU);
+++		if (!ret)
+++			ret = regmap_update_bits(priv->map, RTL8365MB_EGR_BW_RATE_H_REG(i),
+++						 RTL8365MB_EGR_BW_RATE_H_MASK,
+++						 RTL8365MB_BW_RATE_MAX >> 16);
+++		if (ret)
+++			goto out_teardown_leds;
+++	}
+++
++ 	if (mb->chip_info->chip_id == 0x6368) {
++ 		static const u16 regs[] = {
++ 			0x13C5, 0x13C3, 0x13C4, 0x1DC1,
++@@ -3807,6 +3847,130 @@ static void rtl8365mb_port_mirror_del(struct dsa_switch *ds, int port,
++ 	}
++ }
++ 
+++static u32 rtl8365mb_rate_bps_to_hw(u64 rate_bytes_per_sec)
+++{
+++	u64 units = DIV_ROUND_UP_ULL(rate_bytes_per_sec, 1000ULL);
+++
+++	if (units < RTL8365MB_BW_RATE_MIN)
+++		return RTL8365MB_BW_RATE_MIN;
+++	if (units > RTL8365MB_BW_RATE_MAX)
+++		return RTL8365MB_BW_RATE_MAX;
+++	return (u32)units;
+++}
+++
+++static int rtl8365mb_set_ingress_bw(struct realtek_priv *priv, int port,
+++				    u32 rate_8kbps)
+++{
+++	int ret;
+++
+++	ret = regmap_write(priv->map, RTL8365MB_IGR_BW_RATE_L_REG(port),
+++			   rate_8kbps & 0xFFFFU);
+++	if (ret)
+++		return ret;
+++
+++	ret = regmap_update_bits(priv->map, RTL8365MB_IGR_BW_RATE_H_REG(port),
+++				 RTL8365MB_IGR_BW_RATE_H_MASK,
+++				 rate_8kbps >> 16);
+++	if (ret)
+++		return ret;
+++
+++	return regmap_update_bits(priv->map, RTL8365MB_IGR_BW_CTRL_REG(port),
+++				  RTL8365MB_IGR_BW_IFG_EN | RTL8365MB_IGR_BW_FC_EN,
+++				  RTL8365MB_IGR_BW_IFG_EN);
+++}
+++
+++static int rtl8365mb_set_egress_bw(struct realtek_priv *priv, int port,
+++				   u32 rate_8kbps)
+++{
+++	int ret;
+++
+++	ret = regmap_write(priv->map, RTL8365MB_EGR_BW_RATE_L_REG(port),
+++			   rate_8kbps & 0xFFFFU);
+++	if (ret)
+++		return ret;
+++
+++	ret = regmap_update_bits(priv->map, RTL8365MB_EGR_BW_RATE_H_REG(port),
+++				 RTL8365MB_EGR_BW_RATE_H_MASK,
+++				 rate_8kbps >> 16);
+++	if (ret)
+++		return ret;
+++
+++	return regmap_update_bits(priv->map, RTL8365MB_EGR_BW_IFG_REG,
+++				  RTL8365MB_EGR_BW_IFG_EN,
+++				  RTL8365MB_EGR_BW_IFG_EN);
+++}
+++
+++static int rtl8365mb_port_policer_add(struct dsa_switch *ds, int port,
+++				      struct dsa_mall_policer_tc_entry *policer)
+++{
+++	struct realtek_priv *priv = ds->priv;
+++	u32 rate_8kbps;
+++
+++	if (dsa_is_cpu_port(ds, port) || !dsa_is_user_port(ds, port))
+++		return -EOPNOTSUPP;
+++	if (!policer || policer->rate_bytes_per_sec == 0)
+++		return -EINVAL;
+++
+++	rate_8kbps = rtl8365mb_rate_bps_to_hw(policer->rate_bytes_per_sec);
+++	return rtl8365mb_set_ingress_bw(priv, port, rate_8kbps);
+++}
+++
+++static void rtl8365mb_port_policer_del(struct dsa_switch *ds, int port)
+++{
+++	struct realtek_priv *priv = ds->priv;
+++
+++	if (dsa_is_cpu_port(ds, port) || !dsa_is_user_port(ds, port))
+++		return;
+++
+++	rtl8365mb_set_ingress_bw(priv, port, RTL8365MB_BW_RATE_MAX);
+++}
+++
+++static int rtl8365mb_tc_setup_qdisc_tbf(struct dsa_switch *ds, int port,
+++					struct tc_tbf_qopt_offload *qopt)
+++{
+++	struct realtek_priv *priv = ds->priv;
+++	struct rtl8365mb *mb = priv->chip_data;
+++	u32 rate_8kbps;
+++	int ret;
+++
+++	if (dsa_is_cpu_port(ds, port) || !dsa_is_user_port(ds, port))
+++		return -EOPNOTSUPP;
+++	if (qopt->parent != TC_H_ROOT)
+++		return -EOPNOTSUPP;
+++
+++	switch (qopt->command) {
+++	case TC_TBF_REPLACE:
+++		if (qopt->replace_params.rate.rate_bytes_ps == 0)
+++			return -EINVAL;
+++		rate_8kbps = rtl8365mb_rate_bps_to_hw(
+++			qopt->replace_params.rate.rate_bytes_ps);
+++		ret = rtl8365mb_set_egress_bw(priv, port, rate_8kbps);
+++		if (!ret)
+++			mb->tbf_active_mask |= BIT(port);
+++		return ret;
+++	case TC_TBF_DESTROY:
+++		ret = rtl8365mb_set_egress_bw(priv, port, RTL8365MB_BW_RATE_MAX);
+++		if (!ret)
+++			mb->tbf_active_mask &= ~BIT(port);
+++		return ret;
+++	case TC_TBF_STATS:
+++		return (mb->tbf_active_mask & BIT(port)) ? 0 : -EOPNOTSUPP;
+++	default:
+++		return -EOPNOTSUPP;
+++	}
+++}
+++
+++static int rtl8365mb_port_setup_tc(struct dsa_switch *ds, int port,
+++				   enum tc_setup_type type, void *type_data)
+++{
+++	switch (type) {
+++	case TC_SETUP_QDISC_TBF:
+++		return rtl8365mb_tc_setup_qdisc_tbf(ds, port, type_data);
+++	default:
+++		return -EOPNOTSUPP;
+++	}
+++}
+++
++ static const struct phylink_mac_ops rtl8365mb_phylink_mac_ops = {
++ 	.mac_select_pcs = rtl8365mb_phylink_mac_select_pcs,
++ 	.mac_config = rtl8365mb_phylink_mac_config,
++@@ -3836,6 +4000,9 @@ static const struct dsa_switch_ops rtl8365mb_switch_ops = {
++ 	.port_vlan_filtering = rtl8365mb_port_vlan_filtering,
++ 	.port_mirror_add = rtl8365mb_port_mirror_add,
++ 	.port_mirror_del = rtl8365mb_port_mirror_del,
+++	.port_policer_add = rtl8365mb_port_policer_add,
+++	.port_policer_del = rtl8365mb_port_policer_del,
+++	.port_setup_tc = rtl8365mb_port_setup_tc,
++ 	.get_strings = rtl8365mb_get_strings,
++ 	.get_ethtool_stats = rtl8365mb_get_ethtool_stats,
++ 	.get_sset_count = rtl8365mb_get_sset_count,
+-- 
+2.53.0
+

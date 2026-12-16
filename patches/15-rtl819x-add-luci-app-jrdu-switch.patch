@@ -1,0 +1,479 @@
+From: JRDU4311 Port <jrdu4311@local>
+Subject: [PATCH] rtl819x: add luci-app-jrdu-switch Network -> Switch Features LuCI view
+
+Add package/luci/luci-app-jrdu-switch providing:
+- LuCI menu entry (Network -> Switch Features)
+- Minimal rpcd ACL (read/write uci jrdu_switch, read ubus jrdu.switch status)
+- Client-side validated LuCI view with Live Hardware Offload Status card
+
+---
+diff --git a/package/luci/luci-app-jrdu-switch/Makefile b/package/luci/luci-app-jrdu-switch/Makefile
+new file mode 100644
+index 0000000..6e0b524
+--- /dev/null
++++ b/package/luci/luci-app-jrdu-switch/Makefile
+@@ -0,0 +1,50 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++include $(TOPDIR)/rules.mk
++
++PKG_NAME:=luci-app-jrdu-switch
++PKG_RELEASE:=1
++PKG_LICENSE:=GPL-2.0-only
++
++include $(INCLUDE_DIR)/package.mk
++
++define Package/luci-app-jrdu-switch
++  SECTION:=luci
++  CATEGORY:=LuCI
++  SUBMENU:=3. Applications
++  TITLE:=LuCI Switch Features panel for Comtrend JRDU4311
++  DEPENDS:=@TARGET_rtl819x +luci-base +rpcd +jrdu-switch
++  PKGARCH:=all
++endef
++
++define Package/luci-app-jrdu-switch/description
++  LuCI configuration and live status view (Network -> Switch Features) for
++  Comtrend JRDU4311 RTL8370MB hardware port mirroring, per-port ingress/egress
++  rate limiting, and single-bank hardware LAG.
++endef
++
++define Build/Compile
++endef
++
++define Package/luci-app-jrdu-switch/install
++	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
++	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/luci-app-jrdu-switch.json \
++		$(1)/usr/share/rpcd/acl.d/luci-app-jrdu-switch.json
++	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d
++	$(INSTALL_DATA) ./files/usr/share/luci/menu.d/luci-app-jrdu-switch.json \
++		$(1)/usr/share/luci/menu.d/luci-app-jrdu-switch.json
++	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/network
++	$(INSTALL_DATA) ./files/www/luci-static/resources/view/network/jrdu-switch.js \
++		$(1)/www/luci-static/resources/view/network/jrdu-switch.js
++endef
++
++define Package/luci-app-jrdu-switch/postinst
++[ -n "$${IPKG_INSTROOT}" ] || {
++	rm -f /tmp/luci-indexcache.*
++	rm -rf /tmp/luci-modulecache/
++	/etc/init.d/rpcd reload 2>/dev/null || true
++	exit 0
++}
++endef
++
++$(eval $(call BuildPackage,luci-app-jrdu-switch))
+diff --git a/package/luci/luci-app-jrdu-switch/files/usr/share/luci/menu.d/luci-app-jrdu-switch.json b/package/luci/luci-app-jrdu-switch/files/usr/share/luci/menu.d/luci-app-jrdu-switch.json
+new file mode 100644
+index 0000000..1bb856f
+--- /dev/null
++++ b/package/luci/luci-app-jrdu-switch/files/usr/share/luci/menu.d/luci-app-jrdu-switch.json
+@@ -0,0 +1,13 @@
++{
++	"admin/network/jrdu-switch": {
++		"title": "Switch Features",
++		"order": 55,
++		"action": {
++			"type": "view",
++			"path": "network/jrdu-switch"
++		},
++		"depends": {
++			"acl": [ "luci-app-jrdu-switch" ]
++		}
++	}
++}
+diff --git a/package/luci/luci-app-jrdu-switch/files/usr/share/rpcd/acl.d/luci-app-jrdu-switch.json b/package/luci/luci-app-jrdu-switch/files/usr/share/rpcd/acl.d/luci-app-jrdu-switch.json
+new file mode 100644
+index 0000000..5c0411b
+--- /dev/null
++++ b/package/luci/luci-app-jrdu-switch/files/usr/share/rpcd/acl.d/luci-app-jrdu-switch.json
+@@ -0,0 +1,14 @@
++{
++	"luci-app-jrdu-switch": {
++		"description": "Grant access to JRDU4311 Switch Features UCI configuration and read-only rpcd status",
++		"read": {
++			"uci": [ "jrdu_switch" ],
++			"ubus": {
++				"jrdu.switch": [ "status" ]
++			}
++		},
++		"write": {
++			"uci": [ "jrdu_switch" ]
++		}
++	}
++}
+diff --git a/package/luci/luci-app-jrdu-switch/files/www/luci-static/resources/view/network/jrdu-switch.js b/package/luci/luci-app-jrdu-switch/files/www/luci-static/resources/view/network/jrdu-switch.js
+new file mode 100644
+index 0000000..711f408
+--- /dev/null
++++ b/package/luci/luci-app-jrdu-switch/files/www/luci-static/resources/view/network/jrdu-switch.js
+@@ -0,0 +1,369 @@
++'use strict';
++'require dom';
++'require form';
++'require rpc';
++'require uci';
++'require view';
++
++const PORTS = ['lan1', 'lan2', 'lan3', 'lan4', 'lan5', 'lan6', 'lan7', 'lan8'];
++
++const callSwitchStatus = rpc.declare({
++	object: 'jrdu.switch',
++	method: 'status',
++	expect: {
++		'': {
++			schema: 1,
++			ok: false,
++			error: 'rpc',
++			message: _('Invalid response from RPC daemon')
++		}
++	}
++});
++
++function portBank(port) {
++	if (port === 'lan1' || port === 'lan2' || port === 'lan3' || port === 'lan4')
++		return 0;
++	if (port === 'lan5' || port === 'lan6' || port === 'lan7' || port === 'lan8')
++		return 1;
++	return -1;
++}
++
++function splitPorts(val) {
++	if (Array.isArray(val))
++		return val.filter(Boolean);
++	if (typeof val === 'string' && val.trim() !== '')
++		return val.trim().split(/\s+/);
++	return [];
++}
++
++function sortedUnique(arr) {
++	const set = {};
++	arr.forEach(function(item) {
++		if (PORTS.indexOf(item) !== -1)
++			set[item] = true;
++	});
++	return PORTS.filter(function(p) { return !!set[p]; });
++}
++
++function validateRateKbps(sectionId, value) {
++	if (value === null || value === undefined || value === '')
++		return true;
++	if (!/^[0-9]+$/.test(String(value)))
++		return _('Enter an integer in kbps (0 for unlimited, or 8..1000000).');
++	const n = parseInt(value, 10);
++	if (n === 0 || (n >= 8 && n <= 1000000))
++		return true;
++	return _('Rate must be 0 (unlimited) or between 8 and 1000000 kbps.');
++}
++
++function formatMirrorSummary(m) {
++	if (!m || !m.active)
++		return _('Inactive');
++
++	const rx = Array.isArray(m.rx_ports) && m.rx_ports.length ? m.rx_ports.join(', ') : '-';
++	const tx = Array.isArray(m.tx_ports) && m.tx_ports.length ? m.tx_ports.join(', ') : '-';
++	return _('Active -> %s (RX: %s | TX: %s)').format(m.monitor_port || '-', rx, tx);
++}
++
++function formatLagSummary(lag) {
++	if (!lag || !lag.active)
++		return _('Inactive');
++
++	const slaves = Array.isArray(lag.slaves) && lag.slaves.length ? lag.slaves.join(', ') : '-';
++	const bank = lag.bank ? lag.bank : 'unknown';
++	const elig = lag.hw_eligible ? _('HW-Eligible') : _('Not HW-Eligible');
++	const br = lag.bridge ? _('bridge %s').format(lag.bridge) : _('standalone');
++	return _('%s (%s, %s, %s, %s): [%s] — %s').format(
++		lag.name || 'bond0',
++		lag.mode || '-',
++		lag.hash_policy || '-',
++		bank,
++		br,
++		slaves,
++		elig
++	);
++}
++
++function formatRateSummary(rates) {
++	if (!Array.isArray(rates))
++		return '-';
++
++	const limited = rates.filter(function(r) {
++		return r && ((r.ingress_kbps > 0) || (r.egress_kbps > 0));
++	});
++
++	if (limited.length === 0)
++		return _('None (all 8 ports unlimited)');
++
++	return limited.map(function(r) {
++		const parts = [];
++		if (r.ingress_kbps > 0)
++			parts.push('RX %d kbps'.format(r.ingress_kbps));
++		if (r.egress_kbps > 0)
++			parts.push('TX %d kbps'.format(r.egress_kbps));
++		return '%s (%s)'.format(r.port, parts.join(' / '));
++	}).join('; ');
++}
++
++function formatPortLinks(rates) {
++	if (!Array.isArray(rates) || rates.length === 0)
++		return '-';
++
++	return rates.map(function(r) {
++		const up = (r.link === 'up');
++		const label = up && r.speed > 0
++			? '%s: %dM'.format(r.port, r.speed)
++			: '%s: %s'.format(r.port, r.link || 'down');
++		return E('span', {
++			'style': 'display:inline-block;margin:2px 6px 2px 0;padding:1px 6px;border-radius:3px;font-size:90%;' +
++				(up ? 'background:#2e7d32;color:#fff;' : 'background:#555;color:#ddd;')
++		}, [ label ]);
++	});
++}
++
++return view.extend({
++	load() {
++		return Promise.all([
++			uci.load('jrdu_switch'),
++			callSwitchStatus().catch(function(err) {
++				return {
++					schema: 1,
++					ok: false,
++					error: 'rpc_failed',
++					message: (err && err.message) ? err.message : _('RPC call failed')
++				};
++			})
++		]);
++	},
++
++	buildStatusBody(status) {
++		const nodes = [];
++
++		if (!status || status.ok !== true) {
++			nodes.push(E('div', { 'class': 'alert-message warning' }, [
++				E('strong', {}, [ _('Switch Status RPC Error: ') ]),
++				E('span', {}, [ (status && status.message) ? String(status.message) : _('Unable to query jrdu.switch status.') ])
++			]));
++			return nodes;
++		}
++
++		const la = status.last_apply || {};
++		if (la.ok === false && Array.isArray(la.errors) && la.errors.length > 0) {
++			nodes.push(E('div', { 'class': 'alert-message warning' }, [
++				E('strong', {}, [ _('Last Apply Error: ') ]),
++				E('span', {}, [ la.errors.join('; ') ])
++			]));
++		}
++
++		const rows = [
++			[ _('Port Mirroring'), formatMirrorSummary(status.mirror) ],
++			[ _('Hardware LAG'), formatLagSummary(status.lag) ],
++			[ _('Active Rate Limits'), formatRateSummary(status.rates) ],
++			[ _('Port Link States'), E('div', {}, formatPortLinks(status.rates)) ]
++		];
++
++		nodes.push(E('table', { 'class': 'table' }, rows.map(function(row) {
++			return E('tr', { 'class': 'tr' }, [
++				E('td', { 'class': 'td left', 'width': '25%' }, [ E('strong', {}, [ row[0] ]) ]),
++				E('td', { 'class': 'td left' }, [ row[1] ])
++			]);
++		})));
++
++		return nodes;
++	},
++
++	render(loadRes) {
++		const initialStatus = loadRes[1];
++		const self = this;
++
++		const statusBody = E('div', {}, this.buildStatusBody(initialStatus));
++		const refreshBtn = E('button', {
++			'class': 'cbi-button cbi-button-action',
++			'click': function(ev) {
++				ev.preventDefault();
++				refreshBtn.disabled = true;
++				callSwitchStatus().catch(function(err) {
++					return {
++						schema: 1,
++						ok: false,
++						message: (err && err.message) ? err.message : _('RPC call failed')
++					};
++				}).then(function(st) {
++					dom.content(statusBody, self.buildStatusBody(st));
++					refreshBtn.disabled = false;
++				});
++			}
++		}, [ _('Refresh') ]);
++
++		const statusSection = E('div', { 'class': 'cbi-section' }, [
++			E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;' }, [
++				E('h3', { 'style': 'margin:0;' }, [ _('Live Hardware Offload Status') ]),
++				refreshBtn
++			]),
++			statusBody
++		]);
++
++		const m = new form.Map(
++			'jrdu_switch',
++			_('Switch Features'),
++			_('Configure Comtrend JRDU4311 (RTL8370MB DSA) hardware port mirroring, per-port ingress/egress rate limiting, and single-bank hardware LAG. Save & Apply reconciles live switch state.')
++		);
++
++		// -----------------------------------------------------------------
++		// Section 1: Port Mirroring
++		// -----------------------------------------------------------------
++		const sMirror = m.section(
++			form.NamedSection,
++			'mirror',
++			'mirror',
++			_('Port Mirroring'),
++			_('RTL8370MB hardware mirror (0x121C/0x12FB) supports one monitor port. When both RX and TX source lists are set, hardware requires them to match.')
++		);
++		sMirror.anonymous = false;
++		sMirror.addremove = false;
++
++		const oMirEn = sMirror.option(form.Flag, 'enabled', _('Enable Port Mirroring'));
++		oMirEn.rmempty = false;
++
++		const oMirMon = sMirror.option(form.ListValue, 'monitor_port', _('Monitor (Destination) Port'));
++		oMirMon.value('', _('-- Select port --'));
++		PORTS.forEach(function(p) { oMirMon.value(p, p); });
++		oMirMon.depends('enabled', '1');
++		oMirMon.validate = function(sectionId, value) {
++			if (oMirEn.formvalue(sectionId) !== '1')
++				return true;
++			if (!value || PORTS.indexOf(value) === -1)
++				return _('Select a valid monitor port (lan1..lan8).');
++			if (oLagEn.formvalue('lag') === '1') {
++				const lagPorts = sortedUnique(splitPorts(oLagPorts.formvalue('lag')));
++				if (lagPorts.indexOf(value) !== -1)
++					return _('Monitor port cannot be an active LAG member.');
++			}
++			return true;
++		};
++
++		const oMirRx = sMirror.option(form.MultiValue, 'rx_ports', _('Ingress (RX) Source Ports'));
++		PORTS.forEach(function(p) { oMirRx.value(p, p); });
++		oMirRx.depends('enabled', '1');
++
++		const oMirTx = sMirror.option(form.MultiValue, 'tx_ports', _('Egress (TX) Source Ports'));
++		PORTS.forEach(function(p) { oMirTx.value(p, p); });
++		oMirTx.depends('enabled', '1');
++
++		const validateMirrorSources = function(sectionId) {
++			if (oMirEn.formvalue(sectionId) !== '1')
++				return true;
++			const mon = oMirMon.formvalue(sectionId);
++			const rx = sortedUnique(splitPorts(oMirRx.formvalue(sectionId)));
++			const tx = sortedUnique(splitPorts(oMirTx.formvalue(sectionId)));
++			if (rx.length === 0 && tx.length === 0)
++				return _('Select at least one RX or TX source port.');
++			if (mon && (rx.indexOf(mon) !== -1 || tx.indexOf(mon) !== -1))
++				return _('Monitor port cannot mirror itself.');
++			if (rx.length > 0 && tx.length > 0 && rx.join(' ') !== tx.join(' '))
++				return _('Hardware requires RX and TX source port sets to match when both are non-empty.');
++			return true;
++		};
++		oMirRx.validate = validateMirrorSources;
++		oMirTx.validate = validateMirrorSources;
++
++		// -----------------------------------------------------------------
++		// Section 2: Per-Port Rate Limiting
++		// -----------------------------------------------------------------
++		const sRates = m.section(
++			form.TableSection,
++			'port',
++			_('Per-Port Rate Limiting'),
++			_('Hardware ingress policing (clsact pref 200) and egress TBF shaping. Set 0 for unlimited, or 8..1000000 kbps.')
++		);
++		sRates.anonymous = false;
++		sRates.addremove = false;
++
++		const oIng = sRates.option(form.Value, 'ingress_kbps', _('Ingress Limit (kbps)'));
++		oIng.datatype = 'uinteger';
++		oIng.default = '0';
++		oIng.rmempty = false;
++		oIng.validate = validateRateKbps;
++
++		const oEgr = sRates.option(form.Value, 'egress_kbps', _('Egress Limit (kbps)'));
++		oEgr.datatype = 'uinteger';
++		oEgr.default = '0';
++		oEgr.rmempty = false;
++		oEgr.validate = validateRateKbps;
++
++		// -----------------------------------------------------------------
++		// Section 3: Hardware LAG / Trunking
++		// -----------------------------------------------------------------
++		const sLag = m.section(
++			form.NamedSection,
++			'lag',
++			'lag',
++			_('Hardware LAG / Trunking'),
++			_('RTL8370MB supports 1 hardware LAG (bond0) with 2..4 member ports strictly within Bank 0 (lan1..lan4) OR Bank 1 (lan5..lan8).')
++		);
++		sLag.anonymous = false;
++		sLag.addremove = false;
++
++		const oLagEn = sLag.option(form.Flag, 'enabled', _('Enable Hardware LAG (bond0)'));
++		oLagEn.rmempty = false;
++
++		const oLagMode = sLag.option(form.ListValue, 'mode', _('Bonding Mode'));
++		oLagMode.value('802.3ad', _('802.3ad (LACP)'));
++		oLagMode.value('balance-xor', _('balance-xor (Static XOR)'));
++		oLagMode.default = '802.3ad';
++		oLagMode.depends('enabled', '1');
++
++		const oLagHash = sLag.option(form.ListValue, 'hash_policy', _('Transmit Hash Policy'));
++		oLagHash.value('layer2+3', _('layer2+3 (MAC + IP)'));
++		oLagHash.value('layer2', _('layer2 (MAC only)'));
++		oLagHash.value('layer3+4', _('layer3+4 (IP + Port)'));
++		oLagHash.default = 'layer2+3';
++		oLagHash.depends('enabled', '1');
++
++		const oLagMii = sLag.option(form.Value, 'miimon', _('Link Monitor Interval (ms)'));
++		oLagMii.datatype = 'range(10,10000)';
++		oLagMii.default = '100';
++		oLagMii.depends('enabled', '1');
++
++		const oLagBr = sLag.option(form.ListValue, 'bridge', _('Bridge Membership'));
++		oLagBr.value('br-lan', _('Attach bond0 to br-lan'));
++		oLagBr.value('', _('Standalone (not bridged)'));
++		oLagBr.default = 'br-lan';
++		oLagBr.depends('enabled', '1');
++
++		const oLagMgmt = sLag.option(
++			form.Flag,
++			'allow_mgmt_port',
++			_('Allow lan1 (Management Port) in LAG'),
++			_('Safety guard: enslaving lan1 may interrupt management access if the link partner is not configured for LAG.')
++		);
++		oLagMgmt.default = '0';
++		oLagMgmt.rmempty = false;
++		oLagMgmt.depends('enabled', '1');
++
++		const oLagPorts = sLag.option(form.MultiValue, 'ports', _('Member Ports (Single Bank, 2..4 ports)'));
++		PORTS.forEach(function(p) {
++			const bankLabel = (portBank(p) === 0) ? _('Bank 0') : _('Bank 1');
++			oLagPorts.value(p, '%s (%s)'.format(p, bankLabel));
++		});
++		oLagPorts.depends('enabled', '1');
++		oLagPorts.validate = function(sectionId, value) {
++			if (oLagEn.formvalue(sectionId) !== '1')
++				return true;
++			const ports = sortedUnique(splitPorts(value));
++			if (ports.length < 2 || ports.length > 4)
++				return _('Select between 2 and 4 member ports.');
++			const banks = {};
++			ports.forEach(function(p) { banks[portBank(p)] = true; });
++			if (Object.keys(banks).length > 1)
++				return _('Cross-bank LAG is not supported by RTL8370MB; select ports exclusively in Bank 0 (lan1..lan4) or Bank 1 (lan5..lan8).');
++			if (ports.indexOf('lan1') !== -1 && oLagMgmt.formvalue(sectionId) !== '1')
++				return _('Including lan1 requires enabling "Allow lan1 (Management Port) in LAG".');
++			return true;
++		};
++
++		return m.render().then(function(mapEl) {
++			return E('div', {}, [ statusSection, mapEl ]);
++		});
++	}
++});

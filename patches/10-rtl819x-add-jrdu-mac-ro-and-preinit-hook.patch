@@ -1,0 +1,616 @@
+From 5398e7b48acccf03704b7aeead9f6421acf4a69d Mon Sep 17 00:00:00 2001
+From: JRDU4311 Port <jrdu4311@local>
+Date: Wed, 16 Dec 2026 20:06:21 +0530
+Subject: [PATCH 48/48] rtl819x: add jrdu-mac-ro factory MAC extractor and
+ preinit hook
+
+Add read-only factory MAC extractor (package/utils/jrdu-mac-ro) and
+preinit_main hook (05_jrdu4311_factory_mac) for Comtrend JRDU4311, plus
+jrdu-mac-ro in comtrend_jrdu4311 DEVICE_PACKAGES.
+
+Resolves stock-setting2 (primary raw H601) and stock-setting (fallback
+YAFFS2 inband-tags H601) dynamically from /proc/mtd, opens only
+/dev/mtd<N>ro O_RDONLY, skips bad eraseblocks via MEMGETBADBLOCK, and
+validates H601 magic, length, 8-bit checksum, and unicast MAC before
+applying to eth0 and lan1..lan8 while DOWN (preserving DT fallback
+02:4a:52:44:55:01 on any error).
+---
+ package/utils/jrdu-mac-ro/Makefile            |  41 ++
+ package/utils/jrdu-mac-ro/src/jrdu-mac-ro.c   | 472 ++++++++++++++++++
+ .../lib/preinit/05_jrdu4311_factory_mac       |  43 ++
+ target/linux/rtl819x/image/rtl8197f.mk        |   2 +-
+ 4 files changed, 557 insertions(+), 1 deletion(-)
+ create mode 100644 package/utils/jrdu-mac-ro/Makefile
+ create mode 100644 package/utils/jrdu-mac-ro/src/jrdu-mac-ro.c
+ create mode 100644 target/linux/rtl819x/base-files/lib/preinit/05_jrdu4311_factory_mac
+
+diff --git a/package/utils/jrdu-mac-ro/Makefile b/package/utils/jrdu-mac-ro/Makefile
+new file mode 100644
+index 0000000..e87713c
+--- /dev/null
++++ b/package/utils/jrdu-mac-ro/Makefile
+@@ -0,0 +1,41 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++include $(TOPDIR)/rules.mk
++
++PKG_NAME:=jrdu-mac-ro
++PKG_RELEASE:=1
++PKG_LICENSE:=GPL-2.0-only
++
++include $(INCLUDE_DIR)/package.mk
++
++define Package/jrdu-mac-ro
++  SECTION:=utils
++  CATEGORY:=Utilities
++  TITLE:=Read-only factory MAC extractor for Comtrend JRDU4311
++  DEPENDS:=@TARGET_rtl819x
++endef
++
++define Package/jrdu-mac-ro/description
++  Read-only factory MAC extractor for the Comtrend JRDU4311. Resolves
++  stock-setting2 (primary raw H601) and stock-setting (fallback YAFFS2
++  inband-tags H601) dynamically from /proc/mtd, opens only /dev/mtd<N>ro
++  with O_RDONLY, skips NAND bad blocks via MEMGETBADBLOCK, and validates
++  magic, length, 8-bit checksum, and unicast MAC before printing.
++endef
++
++define Build/Prepare
++	mkdir -p $(PKG_BUILD_DIR)
++	$(CP) ./src/* $(PKG_BUILD_DIR)/
++endef
++
++define Build/Compile
++	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) -Wall -Wextra -Werror \
++		-o $(PKG_BUILD_DIR)/jrdu-mac-ro $(PKG_BUILD_DIR)/jrdu-mac-ro.c
++endef
++
++define Package/jrdu-mac-ro/install
++	$(INSTALL_DIR) $(1)/usr/bin
++	$(INSTALL_BIN) $(PKG_BUILD_DIR)/jrdu-mac-ro $(1)/usr/bin/
++endef
++
++$(eval $(call BuildPackage,jrdu-mac-ro))
+diff --git a/package/utils/jrdu-mac-ro/src/jrdu-mac-ro.c b/package/utils/jrdu-mac-ro/src/jrdu-mac-ro.c
+new file mode 100644
+index 0000000..5087296
+--- /dev/null
++++ b/package/utils/jrdu-mac-ro/src/jrdu-mac-ro.c
+@@ -0,0 +1,472 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Read-only factory MAC extractor for Comtrend JRDU4311.
++ *
++ * Reads the Realtek/Comtrend H601 PARAM_HEADER_T record from read-only
++ * stock flash partitions resolved dynamically via /proc/mtd:
++ *   1. Primary:  "stock-setting2" (raw contiguous H601 at eraseblock start)
++ *   2. Fallback: "stock-setting"  (YAFFS2 inband-tags: 2032 B data + 16 B tag
++ *                                  per 2048 B page)
++ *
++ * Safety invariants:
++ *   - Opens only /dev/mtd<N>ro with O_RDONLY | O_CLOEXEC (never writes/erases).
++ *   - Skips NAND bad eraseblocks via ioctl(MEMGETBADBLOCK).
++ *   - Validates "H601" magic, BE16 length [13..8192], 8-bit sum == 0x00,
++ *     and rejects all-00, all-FF, multicast, and dummy 00:00:00:55:55:55 MACs.
++ *   - Prints lowercase xx:xx:xx:xx:xx:xx (or "<mac> <source>" with --source)
++ *     to stdout on success; prints diagnostics only to stderr and exits 1 on
++ *     failure so preinit preserves the DT fallback MAC cleanly.
++ */
++
++#ifndef _POSIX_C_SOURCE
++#define _POSIX_C_SOURCE 200809L
++#endif
++
++#include <errno.h>
++#include <fcntl.h>
++#include <mtd/mtd-user.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#define H601_HDR_LEN         6U
++#define H601_MIN_BODY_LEN    13U   /* boardVer(1) + NIC0(6) + NIC1(6) */
++#define H601_MAX_BODY_LEN    8192U
++#define H601_MAX_REC_LEN     (H601_HDR_LEN + H601_MAX_BODY_LEN)
++#define H601_NIC0_OFF        7U
++
++#define YAFFS_PAGE_SIZE      2048U
++#define YAFFS_DATA_SIZE      2032U
++#define YAFFS_MAX_CHUNKS     5U    /* 5 * 2032 = 10160 >= H601_MAX_REC_LEN */
++#define YAFFS_MAX_CANDIDATES 64U
++
++struct mac_flash_ops {
++	int (*is_bad_block)(void *ctx, uint64_t off);
++	ssize_t (*read_at)(void *ctx, uint64_t off, void *buf, size_t len);
++	uint64_t size;
++	uint32_t erasesize;
++};
++
++static uint16_t read_be16(const uint8_t *p)
++{
++	return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
++}
++
++static uint32_t read_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] |
++	       ((uint32_t)p[1] << 8) |
++	       ((uint32_t)p[2] << 16) |
++	       ((uint32_t)p[3] << 24);
++}
++
++static int mac_is_valid(const uint8_t mac[6])
++{
++	static const uint8_t all_zero[6] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
++	static const uint8_t all_ff[6]   = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++	static const uint8_t rtk_dummy[6] = { 0x00, 0x00, 0x00, 0x55, 0x55, 0x55 };
++
++	if (memcmp(mac, all_zero, 6) == 0)
++		return 0;
++	if (memcmp(mac, all_ff, 6) == 0)
++		return 0;
++	if ((mac[0] & 0x01U) != 0U) /* multicast */
++		return 0;
++	if (memcmp(mac, rtk_dummy, 6) == 0)
++		return 0;
++	return 1;
++}
++
++static int mac_parse_h601_record(const uint8_t *buf, size_t buf_len,
++				 uint8_t mac_out[6])
++{
++	uint16_t body_len;
++	uint32_t sum = 0;
++	size_t i;
++
++	if (!buf || buf_len < H601_HDR_LEN + H601_MIN_BODY_LEN)
++		return -1;
++	if (memcmp(buf, "H601", 4) != 0)
++		return -1;
++
++	body_len = read_be16(buf + 4);
++	if (body_len < H601_MIN_BODY_LEN || body_len > H601_MAX_BODY_LEN)
++		return -1;
++	if ((size_t)H601_HDR_LEN + (size_t)body_len > buf_len)
++		return -1;
++
++	for (i = 0; i < (size_t)body_len; i++)
++		sum += buf[H601_HDR_LEN + i];
++	if ((sum & 0xFFU) != 0U)
++		return -1;
++
++	if (!mac_is_valid(buf + H601_NIC0_OFF))
++		return -1;
++
++	memcpy(mac_out, buf + H601_NIC0_OFF, 6);
++	return 0;
++}
++
++static int mac_scan_raw_h601(const struct mac_flash_ops *ops, void *ctx,
++			     uint8_t mac_out[6], uint64_t *off_out)
++{
++	uint8_t buf[H601_MAX_REC_LEN];
++	uint64_t off;
++	size_t read_len;
++
++	if (!ops || ops->erasesize == 0 || ops->size < ops->erasesize)
++		return -1;
++
++	read_len = sizeof(buf);
++	if (read_len > ops->erasesize)
++		read_len = ops->erasesize;
++
++	for (off = 0; off + ops->erasesize <= ops->size; off += ops->erasesize) {
++		int bad = ops->is_bad_block(ctx, off);
++		ssize_t got;
++
++		if (bad > 0)
++			continue;
++		if (bad < 0)
++			return -1;
++
++		got = ops->read_at(ctx, off, buf, read_len);
++		if (got < (ssize_t)(H601_HDR_LEN + H601_MIN_BODY_LEN))
++			continue;
++
++		if (mac_parse_h601_record(buf, (size_t)got, mac_out) == 0) {
++			if (off_out)
++				*off_out = off;
++			return 0;
++		}
++	}
++
++	return -1;
++}
++
++struct yaffs_cand {
++	uint32_t seq;
++	uint32_t obj_id;
++	uint64_t page_off;
++	uint16_t body_len;
++	uint8_t  chunk1[YAFFS_DATA_SIZE];
++};
++
++static int yaffs_cand_cmp_desc(const void *a, const void *b)
++{
++	const struct yaffs_cand *ca = (const struct yaffs_cand *)a;
++	const struct yaffs_cand *cb = (const struct yaffs_cand *)b;
++
++	if (ca->seq != cb->seq)
++		return (cb->seq > ca->seq) ? 1 : -1;
++	if (ca->page_off != cb->page_off)
++		return (cb->page_off > ca->page_off) ? 1 : -1;
++	return 0;
++}
++
++static int mac_scan_yaffs2_inband_h601(const struct mac_flash_ops *ops, void *ctx,
++				       uint8_t mac_out[6], uint64_t *off_out)
++{
++	struct yaffs_cand *cands;
++	size_t n_cands = 0;
++	uint8_t page[YAFFS_PAGE_SIZE];
++	uint64_t blk_off;
++	size_t ci;
++
++	if (!ops || ops->erasesize < YAFFS_PAGE_SIZE ||
++	    (ops->erasesize % YAFFS_PAGE_SIZE) != 0 ||
++	    ops->size < ops->erasesize)
++		return -1;
++
++	cands = calloc(YAFFS_MAX_CANDIDATES, sizeof(*cands));
++	if (!cands)
++		return -1;
++
++	/* Pass 1: collect all chunk_id==1 pages with valid H601 header */
++	for (blk_off = 0; blk_off + ops->erasesize <= ops->size; blk_off += ops->erasesize) {
++		int bad = ops->is_bad_block(ctx, blk_off);
++		uint64_t p;
++
++		if (bad > 0)
++			continue;
++		if (bad < 0) {
++			free(cands);
++			return -1;
++		}
++
++		for (p = 0; p < ops->erasesize; p += YAFFS_PAGE_SIZE) {
++			uint32_t seq, obj_id, chunk_id, n_bytes;
++			uint16_t body_len;
++			ssize_t got = ops->read_at(ctx, blk_off + p, page, sizeof(page));
++
++			if (got != (ssize_t)sizeof(page))
++				continue;
++
++			seq      = read_le32(page + YAFFS_DATA_SIZE + 0);
++			obj_id   = read_le32(page + YAFFS_DATA_SIZE + 4);
++			chunk_id = read_le32(page + YAFFS_DATA_SIZE + 8);
++			n_bytes  = read_le32(page + YAFFS_DATA_SIZE + 12);
++
++			if (seq == 0U || seq == 0xFFFFFFFFU)
++				continue;
++			if ((obj_id & 0xF0000000U) != 0U || (chunk_id & 0x80000000U) != 0U)
++				continue;
++			if (chunk_id != 1U || n_bytes < H601_HDR_LEN + H601_MIN_BODY_LEN ||
++			    n_bytes > YAFFS_DATA_SIZE)
++				continue;
++			if (memcmp(page, "H601", 4) != 0)
++				continue;
++
++			body_len = read_be16(page + 4);
++			if (body_len < H601_MIN_BODY_LEN || body_len > H601_MAX_BODY_LEN)
++				continue;
++
++			if (n_cands < YAFFS_MAX_CANDIDATES) {
++				cands[n_cands].seq = seq;
++				cands[n_cands].obj_id = obj_id;
++				cands[n_cands].page_off = blk_off + p;
++				cands[n_cands].body_len = body_len;
++				memcpy(cands[n_cands].chunk1, page, YAFFS_DATA_SIZE);
++				n_cands++;
++			}
++		}
++	}
++
++	if (n_cands == 0) {
++		free(cands);
++		return -1;
++	}
++
++	qsort(cands, n_cands, sizeof(*cands), yaffs_cand_cmp_desc);
++
++	/* Pass 2: try newest candidate first, reassembling chunks 2..needed for its obj_id */
++	for (ci = 0; ci < n_cands; ci++) {
++		size_t total_needed = (size_t)H601_HDR_LEN + (size_t)cands[ci].body_len;
++		size_t chunks_needed = (total_needed + YAFFS_DATA_SIZE - 1U) / YAFFS_DATA_SIZE;
++		uint8_t rec[YAFFS_MAX_CHUNKS * YAFFS_DATA_SIZE];
++		uint32_t best_seq[YAFFS_MAX_CHUNKS];
++		uint64_t best_off[YAFFS_MAX_CHUNKS];
++		uint8_t  have_chunk[YAFFS_MAX_CHUNKS];
++		size_t k;
++
++		if (chunks_needed > YAFFS_MAX_CHUNKS)
++			continue;
++
++		memset(rec, 0, sizeof(rec));
++		memset(best_seq, 0, sizeof(best_seq));
++		memset(best_off, 0, sizeof(best_off));
++		memset(have_chunk, 0, sizeof(have_chunk));
++
++		memcpy(rec, cands[ci].chunk1, YAFFS_DATA_SIZE);
++		have_chunk[0] = 1;
++
++		if (chunks_needed > 1) {
++			for (blk_off = 0; blk_off + ops->erasesize <= ops->size;
++			     blk_off += ops->erasesize) {
++				int bad = ops->is_bad_block(ctx, blk_off);
++				uint64_t p;
++
++				if (bad != 0)
++					continue;
++
++				for (p = 0; p < ops->erasesize; p += YAFFS_PAGE_SIZE) {
++					uint32_t seq, obj_id, chunk_id, n_bytes;
++					size_t idx;
++					ssize_t got = ops->read_at(ctx, blk_off + p,
++								   page, sizeof(page));
++
++					if (got != (ssize_t)sizeof(page))
++						continue;
++
++					seq      = read_le32(page + YAFFS_DATA_SIZE + 0);
++					obj_id   = read_le32(page + YAFFS_DATA_SIZE + 4);
++					chunk_id = read_le32(page + YAFFS_DATA_SIZE + 8);
++					n_bytes  = read_le32(page + YAFFS_DATA_SIZE + 12);
++
++					if (seq == 0U || seq == 0xFFFFFFFFU)
++						continue;
++					if (obj_id != cands[ci].obj_id)
++						continue;
++					if (chunk_id < 2U || chunk_id > chunks_needed)
++						continue;
++					if (n_bytes == 0U || n_bytes > YAFFS_DATA_SIZE)
++						continue;
++
++					idx = (size_t)(chunk_id - 1U);
++					if (!have_chunk[idx] || seq > best_seq[idx] ||
++					    (seq == best_seq[idx] && (blk_off + p) > best_off[idx])) {
++						memcpy(rec + idx * YAFFS_DATA_SIZE,
++						       page, n_bytes);
++						best_seq[idx] = seq;
++						best_off[idx] = blk_off + p;
++						have_chunk[idx] = 1;
++					}
++				}
++			}
++		}
++
++		for (k = 0; k < chunks_needed; k++) {
++			if (!have_chunk[k])
++				break;
++		}
++		if (k < chunks_needed)
++			continue;
++
++		if (mac_parse_h601_record(rec, total_needed, mac_out) == 0) {
++			if (off_out)
++				*off_out = cands[ci].page_off;
++			free(cands);
++			return 0;
++		}
++	}
++
++	free(cands);
++	return -1;
++}
++
++#ifndef HOST_UNIT_TEST
++
++struct mtd_ro_ctx {
++	int fd;
++};
++
++static int mtd_ro_is_bad_block(void *ctx, uint64_t off)
++{
++	struct mtd_ro_ctx *mctx = (struct mtd_ro_ctx *)ctx;
++	long long loff = (long long)off;
++	int ret = ioctl(mctx->fd, MEMGETBADBLOCK, &loff);
++
++	if (ret < 0)
++		return -1;
++	return ret > 0 ? 1 : 0;
++}
++
++static ssize_t mtd_ro_read_at(void *ctx, uint64_t off, void *buf, size_t len)
++{
++	struct mtd_ro_ctx *mctx = (struct mtd_ro_ctx *)ctx;
++	uint8_t *dst = (uint8_t *)buf;
++	size_t total = 0;
++
++	while (total < len) {
++		ssize_t n = pread(mctx->fd, dst + total, len - total,
++				  (off_t)(off + total));
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			return -1;
++		}
++		if (n == 0)
++			break;
++		total += (size_t)n;
++	}
++	return (ssize_t)total;
++}
++
++static int find_mtd_by_name(const char *target_name, int *mtd_num_out,
++			    uint64_t *size_out, uint32_t *erasesize_out)
++{
++	FILE *f = fopen("/proc/mtd", "r");
++	char line[256];
++
++	if (!f)
++		return -1;
++
++	while (fgets(line, sizeof(line), f)) {
++		unsigned int num = 0;
++		unsigned long long sz = 0;
++		unsigned long er = 0;
++		char *q1, *q2;
++
++		if (sscanf(line, "mtd%u: %llx %lx", &num, &sz, &er) != 3)
++			continue;
++		q1 = strchr(line, '"');
++		if (!q1)
++			continue;
++		q2 = strchr(q1 + 1, '"');
++		if (!q2)
++			continue;
++		*q2 = '\0';
++		if (strcmp(q1 + 1, target_name) == 0) {
++			fclose(f);
++			*mtd_num_out = (int)num;
++			*size_out = (uint64_t)sz;
++			*erasesize_out = (uint32_t)er;
++			return 0;
++		}
++	}
++
++	fclose(f);
++	return -1;
++}
++
++static int try_partition(const char *part_name, int is_yaffs,
++			 uint8_t mac_out[6], uint64_t *off_out)
++{
++	int mtd_num = -1;
++	uint64_t size = 0;
++	uint32_t erasesize = 0;
++	char dev_path[64];
++	struct mtd_ro_ctx mctx;
++	struct mac_flash_ops ops;
++	int rc;
++
++	if (find_mtd_by_name(part_name, &mtd_num, &size, &erasesize) != 0)
++		return -1;
++
++	snprintf(dev_path, sizeof(dev_path), "/dev/mtd%dro", mtd_num);
++	mctx.fd = open(dev_path, O_RDONLY | O_CLOEXEC);
++	if (mctx.fd < 0)
++		return -1;
++
++	ops.is_bad_block = mtd_ro_is_bad_block;
++	ops.read_at = mtd_ro_read_at;
++	ops.size = size;
++	ops.erasesize = erasesize;
++
++	if (is_yaffs)
++		rc = mac_scan_yaffs2_inband_h601(&ops, &mctx, mac_out, off_out);
++	else
++		rc = mac_scan_raw_h601(&ops, &mctx, mac_out, off_out);
++
++	close(mctx.fd);
++	return rc;
++}
++
++int main(int argc, char **argv)
++{
++	int show_source = 0;
++	uint8_t mac[6];
++	uint64_t off = 0;
++	const char *source = NULL;
++
++	if (argc == 2 && strcmp(argv[1], "--source") == 0) {
++		show_source = 1;
++	} else if (argc != 1) {
++		fprintf(stderr, "usage: %s [--source]\n", argv[0]);
++		return 2;
++	}
++
++	if (try_partition("stock-setting2", 0, mac, &off) == 0) {
++		source = "stock-setting2";
++	} else if (try_partition("stock-setting", 1, mac, &off) == 0) {
++		source = "stock-setting";
++	} else {
++		fprintf(stderr, "jrdu-mac-ro: no valid H601 factory MAC found in stock-setting2 or stock-setting\n");
++		return 1;
++	}
++
++	if (show_source) {
++		printf("%02x:%02x:%02x:%02x:%02x:%02x %s\n",
++		       mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], source);
++	} else {
++		printf("%02x:%02x:%02x:%02x:%02x:%02x\n",
++		       mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
++	}
++
++	return 0;
++}
++
++#endif /* !HOST_UNIT_TEST */
+diff --git a/target/linux/rtl819x/base-files/lib/preinit/05_jrdu4311_factory_mac b/target/linux/rtl819x/base-files/lib/preinit/05_jrdu4311_factory_mac
+new file mode 100644
+index 0000000..714d448
+--- /dev/null
++++ b/target/linux/rtl819x/base-files/lib/preinit/05_jrdu4311_factory_mac
+@@ -0,0 +1,43 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++# Apply JRDU4311 factory MAC from read-only stock flash before netifd/failsafe.
++
++jrdu4311_set_factory_mac() {
++	local board out mac src dev
++
++	board="$(cat /tmp/sysinfo/board_name 2>/dev/null)"
++	[ "$board" = "comtrend,jrdu4311" ] || return 0
++
++	if [ ! -x /usr/bin/jrdu-mac-ro ]; then
++		echo "jrdu4311-mac: jrdu-mac-ro missing, keeping DT fallback MAC" > /dev/kmsg 2>/dev/null || true
++		return 0
++	fi
++
++	out="$(/usr/bin/jrdu-mac-ro --source 2>/dev/null)" || {
++		echo "jrdu4311-mac: no valid factory MAC in stock flash, keeping DT fallback MAC (02:4a:52:44:55:01)" > /dev/kmsg 2>/dev/null || true
++		return 0
++	}
++
++	set -- $out
++	mac="$1"
++	src="${2:-unknown}"
++
++	case "$mac" in
++		[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
++		*)
++			echo "jrdu4311-mac: invalid MAC output, keeping DT fallback MAC (02:4a:52:44:55:01)" > /dev/kmsg 2>/dev/null || true
++			return 0
++			;;
++	esac
++
++	for dev in eth0 lan1 lan2 lan3 lan4 lan5 lan6 lan7 lan8; do
++		[ -d "/sys/class/net/$dev" ] || continue
++		ip link set dev "$dev" down 2>/dev/null || true
++		ip link set dev "$dev" address "$mac" 2>/dev/null || true
++	done
++
++	echo "jrdu4311-mac: applied factory MAC from $src to eth0 and lan1..lan8" > /dev/kmsg 2>/dev/null || true
++	return 0
++}
++
++boot_hook_add preinit_main jrdu4311_set_factory_mac
+diff --git a/target/linux/rtl819x/image/rtl8197f.mk b/target/linux/rtl819x/image/rtl8197f.mk
+index 09059f6..a5b102a 100644
+--- a/target/linux/rtl819x/image/rtl8197f.mk
++++ b/target/linux/rtl819x/image/rtl8197f.mk
+@@ -52,7 +52,7 @@ define Device/comtrend_jrdu4311
+   DEVICE_VENDOR := Comtrend
+   DEVICE_MODEL := JRDU4311
+   DEVICE_DTS := rtl8197f_comtrend_jrdu4311 rtl8197f_comtrend_jrdu4311_installer
+-  DEVICE_PACKAGES := -kmod-rtl8192cd -rtlmib -mtd rtl819x-sum16
++  DEVICE_PACKAGES := -kmod-rtl8192cd -rtlmib -mtd rtl819x-sum16 jrdu-mac-ro
+   LZMA_TEXT_START := 0x82000000
+   CVIMG_KERNEL_BURN_ADDR := 0x00900000
+   CVIMG_LOADER_START_ADDR := 0x82000000
+-- 
+2.53.0
+

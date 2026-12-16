@@ -1,4 +1,4 @@
-# OpenWrt for Comtrend JRDU4311 (v1.1.0 — Stage W1 + PoE UI Polish)
+# OpenWrt for Comtrend JRDU4311 (v1.2.0-prep — Factory MAC, Switch Offload & LuCI Switch Features)
 
 Mainline-oriented OpenWrt (Linux 6.18.41) port for the **Comtrend / Jio JRDU4311** 8-port Gigabit PoE switch (RTL8197FH SoC, 64 MiB DDR2, 128 MiB Macronix MX35LF1GE4AB SPI-NAND, RTL8370MB-CG external switch, TI MSP430 reverse-PoE controller).
 
@@ -6,10 +6,15 @@ Mainline-oriented OpenWrt (Linux 6.18.41) port for the **Comtrend / Jio JRDU4311
 
 ---
 
-## Hardware & Verified Features (v1.1.0)
+## Hardware & Verified Features (v1.2.0-prep)
 
 - **SoC / Memory / Serial**: Realtek RTL8197FH (`mipsel_24kc`), 64 MiB DDR2, UART0 (`38400 8N1`).
-- **Networking (DSA)**: `eth0` conduit to RTL8370MB-CG (`0x6368`) external port 9 (`rtl8_4t` trailer tagging, RGMII, RLDP disabled) exposing `lan1`..`lan8` in `br-lan` (`192.168.10.1/24`, STP `forward_delay=4`), static MAC `02:4a:52:44:55:01`, `ethtool`, `iperf3`.
+- **Networking (DSA) & Factory MAC**: `eth0` conduit to RTL8370MB-CG (`0x6368`) external port 9 (`rtl8_4t` trailer tagging, RGMII, RLDP disabled) exposing `lan1`..`lan8` in `br-lan` (`192.168.10.1/24`, STP `forward_delay=4`), `ethtool`, `iperf3`. At early preinit, `/usr/bin/jrdu-mac-ro` reads the unit's factory MAC from read-only `stock-setting2` (falling back to `stock-setting`, then the DT fallback `02:4a:52:44:55:01`) and applies it to `eth0` and `lan1..lan8` so multiple JRDU4311 switches coexist without MAC collisions.
+- **Hardware Switch Offload (`rtl8365mb` DSA) & LuCI `Network -> Switch Features`**:
+  - **Port Mirroring** (`0x121C`/`0x12FB`, `tc` `clsact` `pref 100` `skip_sw`): single monitor port, RX/TX/both source mirroring (when both RX and TX are set, hardware requires identical source sets).
+  - **Per-Port Ingress Policing & Egress TBF Shaping** (`port*0x20 + 0x0E..0x10`, `port*2 + 0x038C..0x038D`, `0x0300`): hardware ingress policing (`clsact` `pref 200` `skip_sw`) and egress TBF shaping (`root tbf`), `0` (unlimited) or `8..1000000` kbps per port.
+  - **Single-Bank Hardware LAG / Trunking** (`0x08CF`–`0x08D3`, `bond0`): 1 active hardware LAG (`802.3ad` LACP or `balance-xor`, `layer2`/`layer2+3`/`layer3+4`, `2..4` member ports strictly within Bank 0 `lan1..lan4` OR Bank 1 `lan5..lan8`), with `lan1` management-port guard, no-flap idempotency, and automatic `br-lan` + `UP` slave restoration on teardown.
+  - **UCI Persistence & LuCI Panel**: `jrdu-switch` (`/etc/config/jrdu_switch`, `procd` init + hotplug reconcile, read-only `ubus call jrdu.switch status`) and `luci-app-jrdu-switch` (`Network -> Switch Features` with Live Hardware Offload Status card and client-side validation).
 - **Storage & Sysupgrade**: RTL8197F `spi-mem` PIO controller + mainline `spi-nand` (Macronix on-die 4-bit ECC) with **13/15 MTD partitions `read-only;`** — only `kernel` (`mtd7`, `cr6c`) and `ubi` (`mtd9`, 16 MiB SquashFS `ubiblock0_0` + UBIFS overlay) are writable. Warm reboot restores `0xB0[4]` (`ECC_EN=1`) on shutdown and ensures WDT `CDBR` is non-zero.
 - **Hardware Watchdog (`rtl819x-wdt`)**: RTL8197F SoC WDT (`0x18003118` `CDBR` + `0x1800311C` `WDTCNR`, verified `200 MHz` `lexraclk` divided to `500 kHz`, `33.554 s` max hardware timeout, `stop-on-probe`, `nowayout=false`, non-upstream DT compatible `realtek,rtl8197f-wdt`). Managed by `procd` (`30 s` timeout, `5 s` ping interval); live-verified across keepalive soak, magic-close disarm/re-arm, timed hardware reset (`OVSEL=7`, `8.08–9.09 s`), failed-validation armed check, and flashed Option D `sysupgrade` (`procd` magic-closes WDT after validation succeeds and `upgraded` leaves WDT disarmed when `WDTFD` is unset; post-disarm `execvp` failure re-arm path is code-review-only).
 - **LEDs**:
@@ -87,7 +92,7 @@ Verify any `.cr6c` file with:
 ./tools/mkcr6c.py verify openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c
 ```
 
-> Verified in clean from-scratch Ubuntu builds applying `patches/01`..`09` (including Patch `07` `07-mtd-blktrans-guard-register-mtd-blktrans-devs.patch`). Always validate your build against its own `sha256sums`, `mkcr6c.py verify`, and `UBI#`/`UBI!` checks.
+> Verified in clean from-scratch Ubuntu builds for `v1.1.0` (`patches/01`..`09`). `v1.2.0` (`patches/01`..`15`) reference checksums will be added after the clean from-scratch `v1.2.0` build completes. Always validate your build against its own `sha256sums`, `mkcr6c.py verify`, and `UBI#`/`UBI!` checks.
 
 ---
 
