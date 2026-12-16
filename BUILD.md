@@ -190,16 +190,17 @@ print(f"factory.ubi OK: {len(b)} bytes ({len(b)//131072} PEBs)")
 '
 ```
 
-### Reference Artifacts (Stage P2)
+### Reference Artifacts (v1.1.0)
 
 | Artifact | Purpose | Reference Size |
 |---|---|---|
-| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c` | Bank 2 `cr6c` kernel (`mtd6` / `kernel`) | `2,182,114` B (`7cddcca4...811bd31a`) |
-| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-factory.ubi` | Initial Bank 2 UBI (`mtd7` `+0xA00000` / `ubi`) | `3,407,872` B (`26` PEBs, `0450ef01...cb9188d`) |
-| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin` | LuCI / `sysupgrade` tar archive | `5,222,668` B (`6aaa7851...54758`) |
-| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin` | UART / TFTP RAM-boot recovery image | `4,974,288` B (`b83ad501...527090`) |
+| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c` | Bank 2 `cr6c` kernel (`mtd6` / `kernel`) | `2,186,946` B (`7e892a04...9c241f1bb`) |
+| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-factory.ubi` | Initial Bank 2 UBI (`mtd7` `+0xA00000` / `ubi`) | `3,407,872` B (`26` PEBs, `0bb05f08...7ec4904659`) |
+| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-rootfs.squashfs` | RootFS SquashFS image | `3,029,176` B (`ab09eaee...0de8d2f70c`) |
+| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin` | LuCI / `sysupgrade` tar archive | `5,222,675` B (`ef71d939...33febd9c68`) |
+| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin` | UART / TFTP RAM-boot recovery image | `4,977,360` B (`19e8713a...5e569d977d`) |
 
-> **Note on fresh rebuild variance:** Clean from-scratch Ubuntu builds have been observed to emit `squashfs-kernel.cr6c` at `2,182,946` B (`+832` B compressed vs the Stage P2 reference above; exact compressed-stream delta unverified, `factory.ubi` unchanged at `3,407,872` B / `26` PEBs). Always verify your build using its own `sha256sums`, `mkcr6c.py verify` (`sum16 == 0`), and the `UBI#`/`UBI!` check above rather than comparing `kernel.cr6c` digests across environments.
+> **Note on clean rebuild verification:** Reference sizes and SHA-256 digests above are from a verified clean from-scratch Ubuntu build applying `patches/01`..`09` (including Patch `07` `07-mtd-blktrans-guard-register-mtd-blktrans-devs.patch`). Always verify your build using its own `sha256sums`, `mkcr6c.py verify` (`sum16 == 0`), and the `UBI#`/`UBI!` check above, as timestamps or host compression variance can alter exact digests across build environments.
 
 Copy the binaries into a standalone release directory (or pass `bin/targets/rtl819x/rtl8197f/` directly):
 

@@ -73,12 +73,13 @@ gcc -O2 -Wall -Wextra -Werror -Iopenwrt-jrdu4311 tools/host_poe_ro_test.c -o /tm
 /tmp/host_poe_ro_test && rm -f /tmp/host_poe_ro_test
 ```
 
-### Stage P2 Reference Image Checksums
+### v1.1.0 Reference Image Checksums
 
-- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin`: `4,974,288` B (`0x004be6d0`), SHA-256 `b83ad501fb1d62812667b0f9f38c96c188ee5150bb200423505683e7c5527090`
-- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin`: `5,222,668` B (`0x004fb10c`), SHA-256 `6aaa78513340ccea554fcb66e795723edc6049c8affc74f6eb5ca97a29754758`
-- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c`: `2,182,114` B (`0x00214be2`), SHA-256 `7cddcca4449e58b7b1c74f349c04e63f8c5dede207777361aa2afbcd811bd31a`
-- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-factory.ubi`: `3,407,872` B (`26` PEBs), SHA-256 `0450ef01033e73638d2dd7d5709f76011b79b7939dbde097fb3cb198acb9188d`
+- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin`: `4,977,360` B (`0x004bf2d0`), SHA-256 `19e8713ac58c86829864e55052f8f7265d8ea0ce18b00e11c11cc85e569d977d`
+- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin`: `5,222,675` B (`0x004fb113`), SHA-256 `ef71d93952da9e518af24e884619f57cac79122d172795b7744b1133febd9c68`
+- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c`: `2,186,946` B (`0x00215ec2`, payload `2,186,930` B / `0x215eb2`), SHA-256 `7e892a04bbd6ba6695093c53e906517ac17e6053ed6b68588292eb99c241f1bb`
+- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-rootfs.squashfs`: `3,029,176` B (`0x002e38b8`), SHA-256 `ab09eaee5127d52085daa06262cf4461de477343c84964a639a8bf0de8d2f70c`
+- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-factory.ubi`: `3,407,872` B (`26` PEBs), SHA-256 `0bb05f0882969ebf3b6dbb5b4413f4d1abfb297874d4003c17a9b07ec4904659`
 
 Verify any `.cr6c` file with:
 
@@ -86,7 +87,7 @@ Verify any `.cr6c` file with:
 ./tools/mkcr6c.py verify openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c
 ```
 
-> Fresh from-scratch rebuilds apply `patches/01`..`09` and should be validated against their own `sha256sums`, `mkcr6c.py verify`, and `UBI#`/`UBI!` checks (`v1.1.0` reference checksums will be updated after clean from-scratch Ubuntu rebuild verification).
+> Verified in clean from-scratch Ubuntu builds applying `patches/01`..`09` (including Patch `07` `07-mtd-blktrans-guard-register-mtd-blktrans-devs.patch`). Always validate your build against its own `sha256sums`, `mkcr6c.py verify`, and `UBI#`/`UBI!` checks.
 
 ---
 
