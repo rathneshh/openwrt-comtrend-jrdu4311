@@ -109,7 +109,7 @@ Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` o
 - **Host PC packages (Ubuntu / Debian)**:
   ```sh
   # [Host PC]
-  sudo apt update && sudo apt install -y tftp-hpa openssh-client iproute2 coreutils picocom
+  sudo apt update && sudo apt install -y tftp-hpa openssh-client sshpass iproute2 coreutils picocom
   ```
 - **Required files** (from the GitHub `v1.2.0` Release or built via [BUILD.md](BUILD.md)):
   - `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin`
@@ -139,18 +139,19 @@ Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` o
 
 ### Step 1 — Back Up Stock NAND & Stage Bootloader (Stock Bank 0)
 
-1. **`[Host PC]` Configure your Ethernet interface (`<eth-if>`, e.g. `enp3s0`) to `192.168.33.2/24`** (Stock Bank 0 listens on `192.168.33.1`) and copy `tools/jrdu-install.sh` over `ssh` stdin (Stock BusyBox has no `scp` server):
+1. **`[Host PC]` Configure your Ethernet interface (`<eth-if>`, e.g. `enp3s0`) to `192.168.33.2/24`** (Stock Bank 0 listens on `192.168.33.1`), export `SSHPASS`, and copy `tools/jrdu-install.sh` over `ssh` stdin (Stock BusyBox has no `scp` server):
    ```sh
    # [Host PC]
    sudo ip link set <eth-if> up
    sudo ip addr replace 192.168.33.2/24 dev <eth-if>
    ping -c 2 192.168.33.1
 
-   ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-     root@192.168.33.1 'cat > /tmp/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh' \
-     < tools/jrdu-install.sh
+   export SSHPASS='YG*vd2!C2DL=LYXn3ni@'
+   SSH="sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.33.1"
+
+   $SSH 'cat > /tmp/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh' < tools/jrdu-install.sh
    ```
-   *(If stock SSH is not enabled yet, run `python3 -m http.server 8000` in the repo root on `[Host PC]` and `wget -O /tmp/jrdu-install.sh http://192.168.33.2:8000/tools/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh` on `[Router — Stock Shell]`.)*
+   *(Single quotes are required around `SSHPASS` because the stock password contains `*` and `!`. If you prefer not to use `sshpass`, omit `sshpass -e` from `SSH` and enter the password manually. If stock SSH is not enabled yet, run `python3 -m http.server 8000` in the repo root on `[Host PC]` and `wget -O /tmp/jrdu-install.sh http://192.168.33.2:8000/tools/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh` on `[Router — Stock Shell]`.)*
 
 2. **`[Router — Stock Shell]` Run the read-only pre-flight check:**
    ```sh
@@ -160,11 +161,8 @@ Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` o
 
 3. **`[Host PC]` Stream `mtd1..mtd11` + metadata directly off the switch over SSH** (`mtd1..mtd11` total `101 MiB`, which cannot fit in the switch's 64 MiB RAM `/tmp`; `mtd0` is intentionally skipped because its `< 1 MiB` HW-BCH region panics Stock Linux 3.10 if read from offset `0`):
    ```sh
-   # [Host PC]
+   # [Host PC] (reuses $SSH and $SSHPASS from Step 1.1)
    mkdir -p ~/jrdu4311-stock-backup
-   SSH="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.33.1"
-   # Tip: to avoid typing the stock root password for each partition, install sshpass and use:
-   # export SSHPASS='<stock-root-password>'; SSH="sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.33.1"
 
    $SSH 'boot-cfg get_all' > ~/jrdu4311-stock-backup/boot-cfg-get_all.txt
    $SSH 'cat /proc/mtd'    > ~/jrdu4311-stock-backup/proc-mtd.txt
@@ -249,14 +247,13 @@ Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` o
 
 1. **`[Host PC]` Switch `<eth-if>` back to `192.168.33.2/24` and re-copy `tools/jrdu-install.sh`** to `/tmp/jrdu-install.sh` (the reboot cleared `/tmp`):
    ```sh
-   # [Host PC]
+   # [Host PC] (re-export SSHPASS and SSH from Step 1.1 if you opened a new terminal)
    sudo ip addr del 192.168.10.2/24 dev <eth-if> 2>/dev/null || true
    sudo ip addr replace 192.168.33.2/24 dev <eth-if>
    ping -c 2 192.168.33.1
 
-   ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-     root@192.168.33.1 'cat > /tmp/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh' \
-     < tools/jrdu-install.sh
+   $SSH 'cat > /tmp/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh' < tools/jrdu-install.sh
+   unset SSHPASS
    ```
 
 2. **`[Router — Stock Shell]` Activate Bank 2 and reboot** (verifies `cr6c` magic on `linux2` and `hsqs` stub on `rootfs2` before setting `bootbank=1`):
