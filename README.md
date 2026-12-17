@@ -101,7 +101,21 @@ Verify any `.cr6c` file with:
 
 ## Quick Install (Zero-UART via `tools/jrdu-fwkit`)
 
-The standalone `tools/jrdu-fwkit` installer flashes OpenWrt to **Bank 2** over Ethernet with **no UART adapter or case opening required**. It automatically detects factory VLAN 960 units, provisions them, backs up `mtd1..mtd11` + `hw.bin` + `boot-cfg` off-device, checks for Bank 2 bad-block remaps, flashes OpenWrt, and verifies the running system at `http://192.168.10.1`.
+The standalone `tools/jrdu-fwkit` installer flashes OpenWrt to **Bank 2** over Ethernet with **no UART adapter or case opening required**. It automatically verifies stock firmware compatibility, detects factory VLAN 960 units, provisions them, backs up `mtd1..mtd11` + `hw.bin` + `boot-cfg` off-device, checks for Bank 2 bad-block remaps, flashes OpenWrt, and verifies the running system at `http://192.168.10.1`.
+
+> **Tested Reference Unit & Compatibility Warning:**
+> `tools/jrdu-fwkit install-openwrt` has **only been tested and verified on units matching the exact reference hardware and stock `R1.0.33` firmware profile below**.
+> - **Stock `R1.0.8` is UNSUPPORTED by `jrdu-fwkit`:** Its `/bin/boot-cfg` binary lacks `get_boot_max_cnt` / `set_boot_max_cnt`, causing Bank 2 activation to fail (`boot-cfg set_boot_max_cnt 255 failed; restored bootbank=0`). Always run `sudo ./tools/jrdu-fwkit check` first — if your unit is flagged `UNVERIFIED`, do **not** run zero-UART install; use [INSTALL-UART.md](INSTALL-UART.md) (after backing up NAND) or open a GitHub issue with your `check` output.
+
+| Marker | Verified Reference Profile (`jrdu-fwkit` Tested) |
+|---|---|
+| **SoC / RAM** | Realtek `RTL8197FH` (`mipsel_24kc`), `64 MiB DDR2` |
+| **SPI-NAND** | Macronix `MX35LF1GE4AB` (`128 MiB`, 2 KiB page / 128 KiB eraseblock, ID `0xC2 0x12`) |
+| **External Switch / PoE MCU** | Realtek `RTL8370MB-CG` (`0x6368`), TI `MSP430` at I2C `0x48` |
+| **Stock Kernel / `/etc/version`** | Linux `3.10.90`, `RTL819xD v1.0 -- Tue Sep 23 00:32:14 UTC 2025` (`R1.0.33`) |
+| **Stock Firmware Profile** | `flash get SSH_ENABLE` returns `SSH_ENABLE=0` or `SSH_ENABLE=1` (absent on `R1.0.8`) |
+| **`/bin/boot-cfg` CLI** | Supports `boot-cfg get_boot_max_cnt` and `boot-cfg set_boot_max_cnt 255` |
+| **`/proc/mtd` & Running Bank** | 12 stock partitions (`mtd0` `boot` `0x500000` .. `mtd11` `MP_DATA` `0x100000`), running Bank 0 (`root=/dev/mtdblock3`) |
 
 ### Prerequisites & Port Layout
 
@@ -114,15 +128,35 @@ The standalone `tools/jrdu-fwkit` installer flashes OpenWrt to **Bank 2** over E
 
 - **Ports 1–7 (Yellow):** Gigabit Data + Reverse PoE-In (48–54 V 802.3af/at or stock 54 V Jio PoE injector).
 - **Port 8 (Blue):** Gigabit Data + active 48–54 V IEEE 802.3af/at PoE-Out (safe for standard non-PoE devices via TI eFuse auto-detection; do not connect 24 V passive PoE gear).
-- **Cabling:** Power the unit via PoE injector into **Port 7** (Ports 2–6 on R1.0.8), connect your Linux PC Ethernet cable to **Port 1** (Port 7/8 on R1.0.8), and wait **45–60 seconds** for Stock Linux to boot.
+- **Cabling (`R1.0.33+`):** Power the unit via PoE injector into **Port 7**, connect your Linux PC Ethernet cable to **Port 1**, and wait **45–60 seconds** for Stock Linux to boot.
 - **Host PC packages (Ubuntu / Debian):**
   ```sh
   sudo apt update && sudo apt install -y python3 python3-pexpect iproute2 openssh-client sshpass
   ```
 
+### Step 0: Check Compatibility (Read-Only)
+
+Before writing anything to flash, run the read-only compatibility check (prints a side-by-side **Detected vs. Tested Reference** report and writes zero bytes to flash or NVRAM):
+
+```sh
+sudo ./tools/jrdu-fwkit check
+```
+
+*(Or check manually over Stock SSH / Telnet / UART before running any tool:)*
+
+```sh
+uname -r                                # expect: 3.10.90
+head -n 2 /etc/version                  # expect: RTL819xD v1.0 -- Tue Sep 23 ... 2025 (R1.0.33)
+flash get SSH_ENABLE                    # expect: SSH_ENABLE=0 or SSH_ENABLE=1 (fails on R1.0.8)
+boot-cfg get_boot_max_cnt               # expect: numeric/value output (fails/prints usage on R1.0.8)
+cat /proc/cmdline                       # expect: root=/dev/mtdblock3 (Bank 0)
+cat /proc/mtd                           # expect: 12 partitions mtd0..mtd11 (erasesize 00020000)
+dmesg | grep -i nand | head -n 3        # expect: Macronix MX35LF1GE4AB / 128 MiB
+```
+
 ### One-Command Install
 
-Download the `v1.2.0` release files (`*-squashfs-kernel.cr6c`, `*-squashfs-factory.ubi`, `sha256sums`) into one folder (or point directly at `openwrt-jrdu4311/bin/targets/rtl819x/rtl8197f/` from [BUILD.md](BUILD.md)), then run:
+Download the `v1.2.0` release files (`*-squashfs-kernel.cr6c`, `*-squashfs-factory.ubi`, `sha256sums`) into one folder (or point directly at `openwrt-jrdu4311/bin/targets/rtl819x/rtl8197f/` from [BUILD.md](BUILD.md)), then run (`install-openwrt` also re-runs the read-only compatibility check automatically before flashing):
 
 ```sh
 sudo ./tools/jrdu-fwkit install-openwrt /path/to/release_dir
@@ -138,11 +172,12 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.10.
 '
 ```
 
-### `tools/jrdu-fwkit` Commands (4 Public Operations)
+### `tools/jrdu-fwkit` Commands (5 Public Operations)
 
 | Command | Purpose |
 |---|---|
-| `sudo ./tools/jrdu-fwkit install-openwrt <dir>` | End-to-end zero-UART OpenWrt Bank 2 install (auto-provisions VLAN 960, backs up NAND, checks `v2r`/`BBT`, flashes, verifies). |
+| `sudo ./tools/jrdu-fwkit check` | Read-only hardware & stock-firmware compatibility check against the tested `R1.0.33` reference profile (zero flash/NVRAM writes). |
+| `sudo ./tools/jrdu-fwkit install-openwrt <dir>` | End-to-end zero-UART OpenWrt Bank 2 install (runs `check`, auto-provisions VLAN 960, backs up NAND, checks `v2r`/`BBT`, flashes, verifies). |
 | `sudo ./tools/jrdu-fwkit provision` | Convert a factory VLAN 960 unit to flat untagged switching (`192.168.33.1`) with Dropbear SSH enabled (see also [jio-rmdu-switch-conversion](https://github.com/rathneshh/jio-rmdu-switch-conversion/blob/main/TUTORIAL.md)). |
 | `sudo ./tools/jrdu-fwkit backup <out_dir>` | Stream safe off-device backup of `mtd1..mtd11` (skipping `mtd0`), `hw.bin`, `boot-cfg`, and `manifest.json`. |
 | `sudo ./tools/jrdu-fwkit factory-reset --backup-dir <dir>` | Restore `mtd6`, `mtd7`, `mtd8`, `mtd10`, and `hw.bin` from a `manifest.json`-verified backup directory (never touches Bank 0 or bootloaders). |

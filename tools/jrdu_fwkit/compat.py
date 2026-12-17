@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+"""Read-only hardware & stock-firmware compatibility checker for jrdu-fwkit."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from . import bootcfg, hostnet, sshx, ui
+from .partitions import PARTITIONS, STOCK_PART_NAMES
+
+REFERENCE_PROFILE = {
+    "hardware": "Comtrend JRDU4311 (RTL8197FH, 64 MiB DDR2, MX35LF1GE4AB 128 MiB NAND, RTL8370MB-CG)",
+    "stock_kernel": "3.10.90",
+    "stock_fw": "R1.0.33+ (flash get SSH_ENABLE supported)",
+    "boot_cfg": "/bin/boot-cfg supports get_boot_max_cnt / set_boot_max_cnt",
+    "mtd_layout": "12 stock partitions (mtd0..mtd11, 128 KiB eraseblock)",
+    "running_bank": "Bank 0 (root=/dev/mtdblock3)",
+}
+
+
+@dataclass(frozen=True)
+class CompatCheckRow:
+    item: str
+    detected: str
+    expected: str
+    ok: bool
+
+
+@dataclass(frozen=True)
+class CompatReport:
+    rows: list[CompatCheckRow]
+    compatible: bool
+    fw_profile: str
+    nand_info: str = ""
+
+
+def parse_proc_mtd(mtd_text: str) -> dict[str, tuple[int, int]]:
+    return {
+        name: (int(num), int(sz, 16))
+        for num, sz, name in re.findall(
+            r'^mtd(\d+):\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+"([^"]+)"',
+            mtd_text,
+            re.M,
+        )
+    }
+
+
+def evaluate_compat(
+    *,
+    uname_r: str,
+    etc_version: str,
+    ssh_enable_out: str,
+    trunk_out: str,
+    cmdline: str,
+    proc_mtd: str,
+    bootcfg_all_out: str,
+    bootcfg_maxcnt_rc: int,
+    bootcfg_maxcnt_out: str,
+    nand_info: str = "",
+) -> CompatReport:
+    rows: list[CompatCheckRow] = []
+
+    # 1. Stock kernel version
+    kern = uname_r.strip() or "unknown"
+    kern_ok = "3.10.90" in kern
+    rows.append(CompatCheckRow("Stock kernel", kern, REFERENCE_PROFILE["stock_kernel"], kern_ok))
+
+    # 2. Stock firmware profile (R1.0.33+ vs R1.0.8)
+    ver_line = ""
+    for ln in etc_version.splitlines():
+        s = ln.strip()
+        if s:
+            ver_line = s
+            break
+    if "SSH_ENABLE=" in ssh_enable_out:
+        fw_profile = "r1033"
+        fw_detected = f"R1.0.33+ ({ver_line or 'SSH_ENABLE present'})"
+        fw_ok = True
+    elif "R1.0.8" in etc_version or "2024" in ver_line or "PORT_VLAN_TRUNK=" in trunk_out:
+        fw_profile = "r108"
+        fw_detected = f"R1.0.8 / legacy ({ver_line or 'SSH_ENABLE absent'})"
+        fw_ok = False
+    else:
+        fw_profile = "unknown"
+        fw_detected = f"unknown ({ver_line or 'no /etc/version'})"
+        fw_ok = False
+    rows.append(CompatCheckRow("Stock firmware", fw_detected, REFERENCE_PROFILE["stock_fw"], fw_ok))
+
+    # 3. boot-cfg get_boot_max_cnt / set_boot_max_cnt support (read-only probe)
+    maxcnt_supported = (
+        bootcfg_maxcnt_rc == 0
+        and "usage:" not in bootcfg_maxcnt_out.lower()
+        and bool(bootcfg_maxcnt_out.strip())
+    )
+    try:
+        bootcfg.parse_bootcfg_get_all(bootcfg_all_out)
+        get_all_ok = True
+    except RuntimeError:
+        get_all_ok = False
+    bcfg_ok = maxcnt_supported and get_all_ok
+    if bcfg_ok:
+        bcfg_det = f"OK ({bootcfg_maxcnt_out.strip().splitlines()[0]})"
+    elif not maxcnt_supported:
+        bcfg_det = "MISSING get_boot_max_cnt/set_boot_max_cnt (typical on R1.0.8)"
+    else:
+        bcfg_det = "boot-cfg get_all format mismatch"
+    rows.append(CompatCheckRow("boot-cfg CLI", bcfg_det, REFERENCE_PROFILE["boot_cfg"], bcfg_ok))
+
+    # 4. Exact 12-partition /proc/mtd layout
+    parsed_mtd = parse_proc_mtd(proc_mtd)
+    mismatches = [
+        name for name in STOCK_PART_NAMES
+        if parsed_mtd.get(name) != (PARTITIONS[name]["mtd"], PARTITIONS[name]["size"])
+    ]
+    mtd_ok = len(mismatches) == 0
+    mtd_det = f"{len(parsed_mtd)}/12 exact match" if mtd_ok else f"mismatch on {', '.join(mismatches[:4])}"
+    rows.append(CompatCheckRow("/proc/mtd", mtd_det, REFERENCE_PROFILE["mtd_layout"], mtd_ok))
+
+    # 5. Running Bank 0
+    m = re.search(r"root=/dev/mtdblock(\d+)", cmdline)
+    bank_det = f"root=/dev/mtdblock{m.group(1)}" if m else (cmdline.strip()[:40] or "unknown")
+    bank_ok = bool(m and m.group(1) == "3")
+    rows.append(CompatCheckRow("Running bank", bank_det, REFERENCE_PROFILE["running_bank"], bank_ok))
+
+    compatible = all(r.ok for r in rows)
+    return CompatReport(rows=rows, compatible=compatible, fw_profile=fw_profile, nand_info=nand_info)
+
+
+def probe_stock_compat(sw) -> CompatReport:
+    """Run strictly read-only probes over Stock SSH (zero flash or NVRAM writes)."""
+    uname_r = sw.run("uname -r", timeout=15).out
+    etc_ver = sw.run("cat /etc/version 2>/dev/null || true", timeout=15).out
+    ssh_en = sw.run("flash get SSH_ENABLE 2>&1", timeout=15).out
+    trunk = sw.run("flash get PORT_VLAN_TRUNK 2>&1", timeout=15).out
+    cmdline = sw.run("cat /proc/cmdline", timeout=15).out
+    proc_mtd = sw.run("cat /proc/mtd", timeout=15).out
+    bcfg_all = sw.run("boot-cfg get_all 2>&1", timeout=15).out
+    bcfg_max = sw.run("boot-cfg get_boot_max_cnt 2>&1", timeout=15)
+    dmesg_out = sw.run("dmesg 2>/dev/null || true", timeout=20).out
+
+    nand_lines = [
+        ln.strip() for ln in dmesg_out.splitlines()
+        if any(k in ln.lower() for k in ("mx35", "c212", "nand", "rtl8197"))
+    ][:3]
+    nand_info = "; ".join(nand_lines)
+
+    return evaluate_compat(
+        uname_r=uname_r,
+        etc_version=etc_ver,
+        ssh_enable_out=ssh_en,
+        trunk_out=trunk,
+        cmdline=cmdline,
+        proc_mtd=proc_mtd,
+        bootcfg_all_out=bcfg_all,
+        bootcfg_maxcnt_rc=bcfg_max.rc,
+        bootcfg_maxcnt_out=bcfg_max.out or bcfg_max.err,
+        nand_info=nand_info,
+    )
+
+
+def print_compat_report(report: CompatReport) -> None:
+    ui.header("JRDU4311 COMPATIBILITY CHECK (READ-ONLY)")
+    ui.info(f"Tested reference: {REFERENCE_PROFILE['hardware']}")
+    print()
+    for row in report.rows:
+        fn = ui.ok if row.ok else ui.err
+        fn(f"{row.item:<15} | Detected: {row.detected}")
+        if not row.ok:
+            ui.info(f"{'':<15} | Expected: {row.expected}")
+    if report.nand_info:
+        ui.info(f"NAND/SoC dmesg  | {report.nand_info}")
+    print()
+    if report.compatible:
+        ui.ok("VERDICT: COMPATIBLE — unit matches the tested R1.0.33 reference profile.")
+    else:
+        ui.err("VERDICT: UNVERIFIED — DO NOT USE ZERO-UART INSTALL.")
+        if report.fw_profile == "r108":
+            ui.warn("Stock R1.0.8 lacks `boot-cfg set_boot_max_cnt` and is known to fail Bank 2 activation.")
+        ui.info("Use the manual UART/TFTP guide in INSTALL-UART.md (back up NAND first),")
+        ui.info("or open a GitHub issue pasting the `check` output above.")
+
+
+def run_check(
+    *,
+    host: str = hostnet.STOCK_IP,
+    iface: str | None = None,
+    stock_user: str = "root",
+    stock_password: str = "",
+    dry_run: bool = False,
+) -> bool:
+    if dry_run:
+        ui.header("JRDU4311 COMPATIBILITY CHECK (DRY-RUN)")
+        ui.dry(f"connect read-only to {stock_user}@{host} (zero flash/NVRAM writes)")
+        ui.dry("probe uname -r, /etc/version, flash get SSH_ENABLE, /proc/cmdline, /proc/mtd, boot-cfg get_boot_max_cnt")
+        return True
+
+    with hostnet.AliasManager(iface, dry_run=dry_run) as aliases:
+        if host == hostnet.STOCK_IP and not aliases.ensure_alias(hostnet.STOCK_ALIAS):
+            return False
+        sw = sshx.connect_stock(host, user=stock_user, password=stock_password, dry_run=dry_run)
+        if sw is None:
+            ui.err(f"Could not connect to Stock SSH at {host} (check cabling, password, or run `provision` first).")
+            return False
+        report = probe_stock_compat(sw)
+        print_compat_report(report)
+        return report.compatible

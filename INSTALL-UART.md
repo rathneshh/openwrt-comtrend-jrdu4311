@@ -1,6 +1,6 @@
 # UART / TFTP Installation & Recovery Guide (`tools/jrdu-install.sh`)
 
-> **Looking for the easier zero-UART Ethernet installer?** For most units, use `tools/jrdu-fwkit install-openwrt` in [README.md](README.md) — no USB-UART adapter or case opening required. Use this guide if you prefer manual UART/TFTP flashing, hit a Bank 2 `v2r`/`BBT` bad-block remap, or need `<RealTek>` recovery.
+> **Looking for the easier zero-UART Ethernet installer?** For units matching the tested stock `R1.0.33` profile, use `tools/jrdu-fwkit install-openwrt` in [README.md](README.md) — no USB-UART adapter or case opening required. Use this UART/TFTP guide if your unit fails `sudo ./tools/jrdu-fwkit check` (such as stock `R1.0.8`, whose `/bin/boot-cfg` lacks `set_boot_max_cnt`), hits a Bank 2 `v2r`/`BBT` bad-block remap, or needs `<RealTek>` recovery. **Always back up NAND (`mtd1..mtd11`) off-device first before modifying flash or `boot-cfg`.**
 
 Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` on `mtd7`), leaving **Stock Bank 1** untouched. Every command below is labeled with where to run it (`[Host PC]`, `[Router — Stock Shell]`, `[Router — <RealTek> UART]`, or `[Router — OpenWrt]`).
 

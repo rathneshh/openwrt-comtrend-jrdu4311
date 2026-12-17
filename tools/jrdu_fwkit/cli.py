@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from . import __version__, backup, factory_reset, hostnet, install_openwrt, provision, sshx, ui
+from . import __version__, backup, compat, factory_reset, hostnet, install_openwrt, provision, sshx, ui
 
 
 def _add_common_stock_args(p: argparse.ArgumentParser) -> None:
@@ -22,6 +22,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_chk = sub.add_parser(
+        "check",
+        help="Read-only compatibility check against the tested R1.0.33 reference profile (zero writes)",
+    )
+    p_chk.add_argument("--host", default=hostnet.STOCK_IP, help=f"Stock switch IP (default: {hostnet.STOCK_IP})")
+    _add_common_stock_args(p_chk)
 
     p_inst = sub.add_parser(
         "install-openwrt",
@@ -68,6 +75,16 @@ def main(argv: list[str] | None = None) -> int:
         except sshx.CredentialError as e:
             ui.err(str(e))
             return 2
+
+    if args.command == "check":
+        ok = compat.run_check(
+            host=args.host,
+            iface=args.iface,
+            stock_user=args.stock_user,
+            stock_password=stock_password,
+            dry_run=args.dry_run,
+        )
+        return 0 if ok else 1
 
     if args.command == "install-openwrt":
         ok = install_openwrt.run_install_openwrt(

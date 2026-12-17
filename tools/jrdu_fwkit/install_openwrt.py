@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from . import bootcfg, hostnet, provision, sshx, ui
+from . import bootcfg, compat, hostnet, provision, sshx, ui
 from .backup import backup_stock_safe, mtdblock_exact_md5
 from .checksum import md5_bytes, sha256_file, sum16_be
 from .partitions import ERASEBLOCK_SIZE, KERNEL_MAX, PAGE_SIZE, PARTITIONS, STOCK_PART_NAMES
@@ -335,21 +335,12 @@ def run_install_openwrt(
             ui.err("Could not connect to Stock Bank 0 SSH at 192.168.33.1 (verify password & cabling).")
             return False
 
-        ui.step(3, "Running Stock Bank 0 pre-flight gates (read-only)")
-        if bootcfg.running_bank(sw) != 0:
-            ui.err("Switch must be running Stock Bank 0 (root=/dev/mtdblock3); refusing to flash.")
+        ui.step(3, "Running Stock Bank 0 compatibility & pre-flight gates (read-only)")
+        report = compat.probe_stock_compat(sw)
+        compat.print_compat_report(report)
+        if not report.compatible:
+            ui.err("Aborting safely before any backup or flash write.")
             return False
-
-        mtd_txt = sw.run("cat /proc/mtd", timeout=15).out
-        parsed = {
-            name: (int(num), int(sz, 16))
-            for num, sz, name in re.findall(r'^mtd(\d+):\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+"([^"]+)"', mtd_txt, re.M)
-        }
-        for name in STOCK_PART_NAMES:
-            if parsed.get(name) != (PARTITIONS[name]["mtd"], PARTITIONS[name]["size"]):
-                ui.err(f"Unexpected /proc/mtd layout for {name}: got {parsed.get(name)}")
-                return False
-        ui.ok("Stock 12-partition /proc/mtd layout verified")
 
         # v2r (0x100000) & BBT (0x160000) gate via seekable /dev/mtdblock0 (>= 1 MiB only, never < 1 MiB)
         v2r_bytes = sw.read_bytes("dd if=/dev/mtdblock0 bs=2048 skip=512 count=2 2>/dev/null", timeout=30)
