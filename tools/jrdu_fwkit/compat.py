@@ -199,7 +199,27 @@ def run_check(
             return False
         sw = sshx.connect_stock(host, user=stock_user, password=stock_password, dry_run=dry_run)
         if sw is None:
-            ui.err(f"Could not connect to Stock SSH at {host} (check cabling, password, or run `provision` first).")
+            if host == hostnet.STOCK_IP:
+                if hostnet.ping_once(host, timeout=1) and not sshx.tcp_open(host, 22, 1.0):
+                    ui.warn(f"Unit responds on {host} but SSH port 22 is closed (unprovisioned stock unit).")
+                    ui.info("Run `sudo ./tools/jrdu-fwkit provision` first to enable SSH, then re-run `sudo ./tools/jrdu-fwkit check`.")
+                    return False
+                vname = aliases.vlan_up(hostnet.FACTORY_VLAN, hostnet.STOCK_ALIAS)
+                on_vlan = False
+                if vname:
+                    try:
+                        on_vlan = (
+                            hostnet.ping_once(host, timeout=2)
+                            or sshx.tcp_open(host, 80, 1.0)
+                            or sshx.tcp_open(host, 22, 1.0)
+                        )
+                    finally:
+                        aliases.vlan_down(vname)
+                if on_vlan:
+                    ui.warn(f"Detected an unprovisioned factory unit on VLAN {hostnet.FACTORY_VLAN} (typical of stock R1.0.33+).")
+                    ui.info("Run `sudo ./tools/jrdu-fwkit provision` first to enable untagged SSH, then re-run `sudo ./tools/jrdu-fwkit check`.")
+                    return False
+            ui.err(f"Could not connect to Stock SSH at {host} (check cabling, password, or run `sudo ./tools/jrdu-fwkit provision` first).")
             return False
         report = probe_stock_compat(sw)
         print_compat_report(report)

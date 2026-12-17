@@ -142,6 +142,8 @@ Before writing anything to flash, run the read-only compatibility check (prints 
 sudo ./tools/jrdu-fwkit check
 ```
 
+> **Factory-fresh VLAN 960 units:** `check` probes over Stock SSH (`192.168.33.1`). If your unit is still factory-locked on VLAN 960 with SSH closed, `check` will detect VLAN 960 and tell you to run `sudo ./tools/jrdu-fwkit provision` first — or you can run `install-openwrt` directly, which auto-provisions VLAN 960 and then automatically runs `check` before any backup or flash write.
+
 *(Or check manually over Stock SSH / Telnet / UART before running any tool:)*
 
 ```sh
