@@ -32,6 +32,7 @@ class CompatReport:
     compatible: bool
     fw_profile: str
     nand_info: str = ""
+    experimental_r108: bool = False
 
 
 def parse_proc_mtd(mtd_text: str) -> dict[str, tuple[int, int]]:
@@ -57,6 +58,7 @@ def evaluate_compat(
     bootcfg_maxcnt_rc: int,
     bootcfg_maxcnt_out: str,
     nand_info: str = "",
+    experimental_r108: bool = False,
 ) -> CompatReport:
     rows: list[CompatCheckRow] = []
 
@@ -78,12 +80,17 @@ def evaluate_compat(
         fw_ok = True
     elif "R1.0.8" in etc_version or "2024" in ver_line or "PORT_VLAN_TRUNK=" in trunk_out:
         fw_profile = "r108"
-        fw_detected = f"R1.0.8 / legacy ({ver_line or 'SSH_ENABLE absent'})"
-        fw_ok = False
+        if experimental_r108:
+            fw_detected = f"R1.0.8 / legacy ({ver_line or 'SSH_ENABLE absent'}) [experimental opt-in]"
+            fw_ok = True
+        else:
+            fw_detected = f"R1.0.8 / legacy ({ver_line or 'SSH_ENABLE absent'})"
+            fw_ok = False
     else:
         fw_profile = "unknown"
         fw_detected = f"unknown ({ver_line or 'no /etc/version'})"
         fw_ok = False
+    r108_opt_in = experimental_r108 and fw_profile == "r108"
     rows.append(CompatCheckRow("Stock firmware", fw_detected, REFERENCE_PROFILE["stock_fw"], fw_ok))
 
     # 3. boot-cfg get_boot_max_cnt / set_boot_max_cnt support (read-only probe)
@@ -97,13 +104,18 @@ def evaluate_compat(
         get_all_ok = True
     except RuntimeError:
         get_all_ok = False
-    bcfg_ok = maxcnt_supported and get_all_ok
-    if bcfg_ok:
+    if maxcnt_supported and get_all_ok:
+        bcfg_ok = True
         bcfg_det = f"OK ({bootcfg_maxcnt_out.strip().splitlines()[0]})"
-    elif not maxcnt_supported:
-        bcfg_det = "MISSING get_boot_max_cnt/set_boot_max_cnt (typical on R1.0.8)"
-    else:
+    elif r108_opt_in and get_all_ok:
+        bcfg_ok = True
+        bcfg_det = "get_all OK; get_boot_max_cnt absent (skipped under --experimental-r108)"
+    elif not get_all_ok:
+        bcfg_ok = False
         bcfg_det = "boot-cfg get_all format mismatch"
+    else:
+        bcfg_ok = False
+        bcfg_det = "MISSING get_boot_max_cnt/set_boot_max_cnt (typical on R1.0.8)"
     rows.append(CompatCheckRow("boot-cfg CLI", bcfg_det, REFERENCE_PROFILE["boot_cfg"], bcfg_ok))
 
     # 4. Exact 12-partition /proc/mtd layout
@@ -123,10 +135,16 @@ def evaluate_compat(
     rows.append(CompatCheckRow("Running bank", bank_det, REFERENCE_PROFILE["running_bank"], bank_ok))
 
     compatible = all(r.ok for r in rows)
-    return CompatReport(rows=rows, compatible=compatible, fw_profile=fw_profile, nand_info=nand_info)
+    return CompatReport(
+        rows=rows,
+        compatible=compatible,
+        fw_profile=fw_profile,
+        nand_info=nand_info,
+        experimental_r108=r108_opt_in,
+    )
 
 
-def probe_stock_compat(sw) -> CompatReport:
+def probe_stock_compat(sw, *, experimental_r108: bool = False) -> CompatReport:
     """Run strictly read-only probes over Stock SSH (zero flash or NVRAM writes)."""
     uname_r = sw.run("uname -r", timeout=15).out
     etc_ver = sw.run("cat /etc/version 2>/dev/null || true", timeout=15).out
@@ -155,6 +173,7 @@ def probe_stock_compat(sw) -> CompatReport:
         bootcfg_maxcnt_rc=bcfg_max.rc,
         bootcfg_maxcnt_out=bcfg_max.out or bcfg_max.err,
         nand_info=nand_info,
+        experimental_r108=experimental_r108,
     )
 
 
@@ -170,13 +189,19 @@ def print_compat_report(report: CompatReport) -> None:
     if report.nand_info:
         ui.info(f"NAND/SoC dmesg  | {report.nand_info}")
     print()
-    if report.compatible:
+    if report.compatible and report.experimental_r108:
+        ui.warn("VERDICT: EXPERIMENTAL COMPATIBLE (R1.0.8 opt-in) — NOT YET HARDWARE-VERIFIED.")
+        ui.warn("Stock R1.0.8 has NOT been hardware-verified past 10 reboots (bootmaxcnt=10).")
+        ui.warn("This mode skips `boot-cfg set_boot_max_cnt 255` and relies on `boot-cfg set_fw_dual 0`.")
+        ui.info("After install, please confirm 12 consecutive reboots stay on OpenWrt and report the result + backed-up mtd4.bin SHA-256.")
+    elif report.compatible:
         ui.ok("VERDICT: COMPATIBLE — unit matches the tested R1.0.33 reference profile.")
     else:
         ui.err("VERDICT: UNVERIFIED — DO NOT USE ZERO-UART INSTALL.")
         if report.fw_profile == "r108":
-            ui.warn("Stock R1.0.8 lacks `boot-cfg set_boot_max_cnt` and is known to fail Bank 2 activation.")
-        ui.info("Use the manual UART/TFTP guide in INSTALL-UART.md (back up NAND first),")
+            ui.warn("Stock R1.0.8 lacks `boot-cfg set_boot_max_cnt` and is blocked by default.")
+            ui.info("An untested opt-in `--experimental-r108` flag is available for R1.0.8 owners willing to verify multi-reboot behavior (12 consecutive reboots).")
+        ui.info("Otherwise use the manual UART/TFTP guide in INSTALL-UART.md (back up NAND first),")
         ui.info("or open a GitHub issue pasting the `check` output above.")
 
 
@@ -186,12 +211,15 @@ def run_check(
     iface: str | None = None,
     stock_user: str = "root",
     stock_password: str = "",
+    experimental_r108: bool = False,
     dry_run: bool = False,
 ) -> bool:
     if dry_run:
         ui.header("JRDU4311 COMPATIBILITY CHECK (DRY-RUN)")
         ui.dry(f"connect read-only to {stock_user}@{host} (zero flash/NVRAM writes)")
         ui.dry("probe uname -r, /etc/version, flash get SSH_ENABLE, /proc/cmdline, /proc/mtd, boot-cfg get_boot_max_cnt")
+        if experimental_r108:
+            ui.dry("experimental R1.0.8 opt-in enabled (allows R1.0.8 without SSH_ENABLE / get_boot_max_cnt)")
         return True
 
     with hostnet.AliasManager(iface, dry_run=dry_run) as aliases:
@@ -221,6 +249,6 @@ def run_check(
                     return False
             ui.err(f"Could not connect to Stock SSH at {host} (check cabling, password, or run `sudo ./tools/jrdu-fwkit provision` first).")
             return False
-        report = probe_stock_compat(sw)
+        report = probe_stock_compat(sw, experimental_r108=experimental_r108)
         print_compat_report(report)
         return report.compatible

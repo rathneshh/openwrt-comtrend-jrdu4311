@@ -300,8 +300,11 @@ check_owrt_partitions() {
 	cnt="$(read_hex_bytes "/dev/mtd${cfgmtd}ro" 10 1)"
 	dual="$(read_hex_bytes "/dev/mtd${cfgmtd}ro" 76 1)"
 	note "OpenWrt MTD/CFG OK: 13/15 RO, stub hsqs sum16=0, CFG bank=0x$bank maxcnt=0x$maxcnt cnt=0x$cnt dual=0x$dual"
-	[ "$maxcnt" = "ff" ] && [ "$dual" = "00" ] || \
-		die "CFG unsafe (need maxcnt=0xff and dual=0x00; got maxcnt=0x$maxcnt dual=0x$dual). Run stock-stage-prep in stock Linux first."
+	[ "$dual" = "00" ] || \
+		die "CFG unsafe (need dual=0x00; got maxcnt=0x$maxcnt dual=0x$dual). Run stock-stage-prep in stock Linux first."
+	if [ "$maxcnt" != "ff" ]; then
+		note "NOTE: CFG maxcnt=0x$maxcnt (not 0xff, e.g. 0x0a on stock R1.0.8); dual=0x00 is set so continuing."
+	fi
 }
 
 cmd_owrt_check() {

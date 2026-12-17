@@ -104,8 +104,8 @@ Verify any `.cr6c` file with:
 The standalone `tools/jrdu-fwkit` installer flashes OpenWrt to **Bank 2** over Ethernet with **no UART adapter or case opening required**. It automatically verifies stock firmware compatibility, detects factory VLAN 960 units, provisions them, backs up `mtd1..mtd11` + `hw.bin` + `boot-cfg` off-device, checks for Bank 2 bad-block remaps, flashes OpenWrt, and verifies the running system at `http://192.168.10.1`.
 
 > **Tested Reference Unit & Compatibility Warning:**
-> `tools/jrdu-fwkit install-openwrt` has **only been tested and verified on units matching the exact reference hardware and stock `R1.0.33` firmware profile below**.
-> - **Stock `R1.0.8` is UNSUPPORTED by `jrdu-fwkit`:** Its `/bin/boot-cfg` binary lacks `get_boot_max_cnt` / `set_boot_max_cnt`, causing Bank 2 activation to fail (`boot-cfg set_boot_max_cnt 255 failed; restored bootbank=0`). Always run `sudo ./tools/jrdu-fwkit check` first — if your unit is flagged `UNVERIFIED`, do **not** run zero-UART install; use [INSTALL-UART.md](INSTALL-UART.md) (after backing up NAND) or open a GitHub issue with your `check` output.
+> `tools/jrdu-fwkit install-openwrt` has **only been hardware-verified on units matching the exact reference hardware and stock `R1.0.33` firmware profile below**.
+> - **Stock `R1.0.8` is blocked by default:** Its `/bin/boot-cfg` binary lacks `get_boot_max_cnt` / `set_boot_max_cnt` (default `bootmaxcnt=10`). An opt-in, not-yet-hardware-verified **`--experimental-r108`** mode (`sudo ./tools/jrdu-fwkit install-openwrt --experimental-r108 /path/to/release_dir`) skips `boot-cfg set_boot_max_cnt 255` and relies on `boot-cfg set_fw_dual 0`. Always run `sudo ./tools/jrdu-fwkit check` first; if your unit is flagged `UNVERIFIED` for any other reason, do **not** run zero-UART install — use [INSTALL-UART.md](INSTALL-UART.md) (after backing up NAND) or open a GitHub issue with your `check` output.
 
 | Marker | Verified Reference Profile (`jrdu-fwkit` Tested) |
 |---|---|
@@ -133,6 +133,12 @@ The standalone `tools/jrdu-fwkit` installer flashes OpenWrt to **Bank 2** over E
   ```sh
   sudo apt update && sudo apt install -y python3 python3-pexpect iproute2 openssh-client sshpass
   ```
+
+> **Stock `R1.0.8` (Experimental):**
+> - **Cabling differs on `R1.0.8`:** Power the unit via PoE-in on **Ports 2–6** and connect your Linux PC Ethernet cable to **Port 7 or Port 8**.
+> - **Opt-in install:** Preview compatibility with `sudo ./tools/jrdu-fwkit check --experimental-r108`, then install with `sudo ./tools/jrdu-fwkit install-openwrt --experimental-r108 /path/to/release_dir`. This skips `boot-cfg set_boot_max_cnt 255` and relies on `boot-cfg set_fw_dual 0`.
+> - **Never cross-flash `hw.bin`** between `R1.0.8` and `R1.0.33` units (`hw.bin` is incompatible across stock branches; always restore only a unit's own backed-up `hw.bin`).
+> - If you test `--experimental-r108`, please confirm **12 consecutive reboots** stay on OpenWrt (past `bootmaxcnt=10`) and report the result along with your backed-up `mtd4.bin` SHA-256.
 
 ### Step 0: Check Compatibility (Read-Only)
 

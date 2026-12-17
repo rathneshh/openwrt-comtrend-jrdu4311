@@ -255,6 +255,22 @@ def _print_openwrt_summary(sw) -> bool:
     return ok_ecc
 
 
+def _read_backup_mtd4_sha256(bdir: Path) -> str | None:
+    manifest_path = bdir / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            sha = manifest.get("files", {}).get("mtd4.bin", {}).get("sha256")
+            if isinstance(sha, str) and len(sha) == 64:
+                return sha
+        except (OSError, json.JSONDecodeError, AttributeError):
+            pass
+    mtd4_path = bdir / "mtd4.bin"
+    if mtd4_path.is_file():
+        return sha256_file(mtd4_path)
+    return None
+
+
 def run_install_openwrt(
     binaries_dir: Path,
     *,
@@ -262,6 +278,7 @@ def run_install_openwrt(
     iface: str | None = None,
     stock_user: str = "root",
     stock_password: str = "",
+    experimental_r108: bool = False,
     dry_run: bool = False,
 ) -> bool:
     ui.header("INSTALL OPENWRT TO BANK 2 (ZERO-UART)")
@@ -284,7 +301,12 @@ def run_install_openwrt(
         ui.dry(f"stream backup mtd1..mtd11 + hw.bin + boot-cfg -> {backup_dir or './jrdu-stock-backup-<timestamp>'}")
         ui.dry(f"flash_erase /dev/mtd7 {UBI_MTD7_OFFSET:#x} {UBI_MTD7_BLOCKS} && write {bins.factory_ubi.name}")
         ui.dry(f"flash_erase /dev/mtd6 0 0 && write {bins.kernel_cr6c.name}")
-        ui.dry("killall timelycheck; boot-cfg set_bootrstop 1 / set_cnt 0 / set_boot_max_cnt 255 / set_fw_dual 0 / set_bank 1; reboot")
+        if experimental_r108:
+            ui.dry(
+                "killall timelycheck; boot-cfg set_bootrstop 1 / set_cnt 0 / [skip set_boot_max_cnt 255 on R1.0.8] / set_fw_dual 0 / set_bank 1; reboot"
+            )
+        else:
+            ui.dry("killall timelycheck; boot-cfg set_bootrstop 1 / set_cnt 0 / set_boot_max_cnt 255 / set_fw_dual 0 / set_bank 1; reboot")
         ui.dry("verify OpenWrt at http://192.168.10.1")
         return True
 
@@ -336,11 +358,12 @@ def run_install_openwrt(
             return False
 
         ui.step(3, "Running Stock Bank 0 compatibility & pre-flight gates (read-only)")
-        report = compat.probe_stock_compat(sw)
+        report = compat.probe_stock_compat(sw, experimental_r108=experimental_r108)
         compat.print_compat_report(report)
         if not report.compatible:
             ui.err("Aborting safely before any backup or flash write.")
             return False
+        is_r108_mode = report.experimental_r108 and report.fw_profile == "r108"
 
         # v2r (0x100000) & BBT (0x160000) gate via seekable /dev/mtdblock0 (>= 1 MiB only, never < 1 MiB)
         v2r_bytes = sw.read_bytes("dd if=/dev/mtdblock0 bs=2048 skip=512 count=2 2>/dev/null", timeout=30)
@@ -387,9 +410,10 @@ def run_install_openwrt(
         ui.ok(f"Stock rootfs2 stub verified (hsqs signed_len={signed_len} B, sum16=0)")
 
         ui.step(4, "Off-device safe NAND backup (mtd1..mtd11 + hw.bin + boot-cfg)")
-        bdir = backup_dir or Path(time.strftime("jrdu-stock-backup-%Y%m%d-%H%M%S"))
+        bdir = (backup_dir or Path(time.strftime("jrdu-stock-backup-%Y%m%d-%H%M%S"))).expanduser().resolve()
         if not backup_stock_safe(sw, bdir, dry_run=dry_run, live_mtd2_md5=mtd2_md5, live_mtd3_md5=mtd3_md5):
             return False
+        mtd4_sha = _read_backup_mtd4_sha256(bdir)
 
         ui.step(5, "Flashing Bank 2 (UBI at mtd7 +0xA00000 first, kernel.cr6c at mtd6 last)")
         if not sw.run(f"flash_erase /dev/mtd7 {UBI_MTD7_OFFSET:#x} {UBI_MTD7_BLOCKS}", timeout=300, mutating=True).ok:
@@ -424,13 +448,26 @@ def run_install_openwrt(
 
         ui.step(6, "Updating CFG via boot-cfg and rebooting into Bank 2")
         sw.run("killall timelycheck 2>/dev/null || true", timeout=15, mutating=True)
-        for cmd in (
-            "boot-cfg set_bootrstop 1",
-            "boot-cfg set_cnt 0",
-            "boot-cfg set_boot_max_cnt 255",
-            "boot-cfg set_fw_dual 0",
-            "boot-cfg set_bank 1",
-        ):
+        if is_r108_mode:
+            ui.warn("Experimental R1.0.8 mode: skipping `boot-cfg set_boot_max_cnt 255` (relying on `set_fw_dual 0`).")
+            bcfg_cmds: tuple[str, ...] = (
+                "boot-cfg set_bootrstop 1",
+                "boot-cfg set_cnt 0",
+                "boot-cfg set_fw_dual 0",
+                "boot-cfg set_bank 1",
+            )
+            want_cfg = {"bootmode": 0, "bootbank": 1, "bootcnt": 0, "is_boot_stop": 1, "is_fw_dual_image": 0}
+        else:
+            bcfg_cmds = (
+                "boot-cfg set_bootrstop 1",
+                "boot-cfg set_cnt 0",
+                "boot-cfg set_boot_max_cnt 255",
+                "boot-cfg set_fw_dual 0",
+                "boot-cfg set_bank 1",
+            )
+            want_cfg = {"bootmode": 0, "bootbank": 1, "bootcnt": 0, "bootmaxcnt": 255, "is_boot_stop": 1, "is_fw_dual_image": 0}
+
+        for cmd in bcfg_cmds:
             if not sw.run(cmd, timeout=20, mutating=True).ok:
                 sw.run("boot-cfg set_bank 0 && boot-cfg set_cnt 0", timeout=20, mutating=True)
                 ui.err(f"{cmd} failed; restored bootbank=0.")
@@ -443,7 +480,6 @@ def run_install_openwrt(
             sw.run("boot-cfg set_bank 0 && boot-cfg set_cnt 0", timeout=20, mutating=True)
             ui.err(f"{e}; restored bootbank=0.")
             return False
-        want_cfg = {"bootmode": 0, "bootbank": 1, "bootcnt": 0, "bootmaxcnt": 255, "is_boot_stop": 1, "is_fw_dual_image": 0}
         if any(cfg1[k] != v or cfg2[k] != v for k, v in want_cfg.items()):
             sw.run("boot-cfg set_bank 0 && boot-cfg set_cnt 0", timeout=20, mutating=True)
             ui.err("boot-cfg double verification failed; restored bootbank=0.")
@@ -471,4 +507,9 @@ def run_install_openwrt(
             ui.header("OPENWRT INSTALLED & VERIFIED")
             ui.ok("LuCI Web UI : http://192.168.10.1 (root, no password yet — run `passwd` immediately!)")
             ui.ok(f"Host alias  : {hostnet.OPENWRT_ALIAS} left active on {aliases.iface} for browser access")
+            ui.ok(f"Backup dir  : {bdir} (manifest.json)")
+            if mtd4_sha:
+                ui.ok(f"mtd4 (boot2): SHA-256 {mtd4_sha}")
+            if is_r108_mode:
+                ui.warn("R1.0.8 verification: please confirm 12 consecutive reboots stay on OpenWrt (bootcnt > 10) and report the result + mtd4.bin SHA-256 above.")
         return ok

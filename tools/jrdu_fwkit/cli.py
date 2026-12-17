@@ -28,6 +28,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Read-only compatibility check against the tested R1.0.33 reference profile (zero writes)",
     )
     p_chk.add_argument("--host", default=hostnet.STOCK_IP, help=f"Stock switch IP (default: {hostnet.STOCK_IP})")
+    p_chk.add_argument(
+        "--experimental-r108",
+        action="store_true",
+        help="Preview opt-in experimental R1.0.8 compatibility (unverified past 10 reboots)",
+    )
     _add_common_stock_args(p_chk)
 
     p_inst = sub.add_parser(
@@ -36,6 +41,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_inst.add_argument("binaries_dir", type=Path, help="Directory containing OpenWrt kernel.cr6c, factory.ubi, and sha256sums")
     p_inst.add_argument("--backup-dir", type=Path, default=None, help="Destination directory for pre-install NAND backup")
+    p_inst.add_argument(
+        "--experimental-r108",
+        action="store_true",
+        help="Opt-in experimental support for stock R1.0.8 (skips set_boot_max_cnt 255; unverified past 10 reboots)",
+    )
     _add_common_stock_args(p_inst)
 
     p_prov = sub.add_parser(
@@ -82,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
             iface=args.iface,
             stock_user=args.stock_user,
             stock_password=stock_password,
+            experimental_r108=args.experimental_r108,
             dry_run=args.dry_run,
         )
         return 0 if ok else 1
@@ -93,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
             iface=args.iface,
             stock_user=args.stock_user,
             stock_password=stock_password,
+            experimental_r108=args.experimental_r108,
             dry_run=args.dry_run,
         )
         return 0 if ok else 1
