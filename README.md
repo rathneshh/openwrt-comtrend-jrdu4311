@@ -28,7 +28,7 @@ Mainline-oriented OpenWrt (Linux 6.18.41) port for the **Comtrend / Jio JRDU4311
 
 ## Known Limitations & Safety Warnings
 
-- **Socket 8 PoE-out has no software control or telemetry**: Socket 8's 48 V PoE-out is hardware-managed and always enabled; OpenWrt does not expose a software shutoff or MCU voltage reading for it (the PoE MCU monitors Reverse-PoE input Sockets 1–7 only).
+- **Socket 8 (Blue) PoE-out has no software control or telemetry**: Port 8 provides hardware-managed active 48–54 V IEEE 802.3af/at PoE-out (automatic detection via internal TI eFuse makes it safe for standard non-PoE Ethernet devices; do not connect 24 V passive PoE gear). OpenWrt does not expose software power toggling or MCU voltage readings for Port 8 (the PoE MCU monitors Reverse-PoE input Ports 1–7 only).
 - **Socket channel mapping**: `P4` -> `Socket 5` and `P6` -> `Socket 7` are hardware-verified; remaining `P0..P3` / `P5` follow sequential channel order.
 - **No physical reset button**: `GPIOA[0]` shares `SPI_NAND_CK` and no reset switch is populated on the PCB; no reset button handler is registered.
 - **Watchdog boot-status (`WDIOF_CARDRESET`)**: `boot2` clears `WDTCNR[20]` (`WatchDogIND`) before Linux boots, so Linux `bootstatus` always reports `0` (while `boot2` prints `Reboot Result from Watchdog Timeout!` on UART). `procd`'s post-disarm `execvp` failure re-arm path is code-review-only.
@@ -105,7 +105,7 @@ Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` o
 
 - **Hardware**:
   - **3.3 V TTL USB-UART adapter** connected to UART0 (TX, RX, GND; **3.3 V logic only — never 5 V**). Serial settings: **`38400 8N1`**, flow control **OFF** (`picocom -b 38400 --flow n /dev/ttyUSB0` or `screen /dev/ttyUSB0 38400`).
-  - Power the switch via Reverse-PoE on Sockets 1–7 and connect your PC Ethernet cable to Sockets 1–7 during installation (Socket 8 is hardware-managed PoE-out).
+  - Power the switch via Reverse-PoE on Ports 1–7 (Yellow) and connect your PC Ethernet cable as shown in the **Physical Port Layout** below (Ports 1–7 Yellow = Gigabit Data + Reverse PoE-In; Port 8 Blue = Gigabit Data + active 48–54 V 802.3af/at PoE-Out, safe for standard non-PoE devices, avoid 24 V passive PoE).
 - **Host PC packages (Ubuntu / Debian)**:
   ```sh
   # [Host PC]
@@ -126,10 +126,44 @@ Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` o
 
 ---
 
-### Stock Firmware Access & Credentials
+### Step 0 — Unlock & Provision Factory Unit (Required Prerequisite)
 
-- **Factory-locked units (VLAN 960):** Out-of-the-box Jio/Comtrend JRDU4311 units restrict management to VLAN 960 and may require initial network provisioning before stock SSH is reachable over untagged Ethernet — see [jio-rmdu-switch-conversion](https://github.com/rathneshh/jio-rmdu-switch-conversion) for provisioning steps.
-- **Direct UART access:** The UART serial console (`38400 8N1`) works directly with the `root` credentials below.
+> *Skip Step 0 only if your unit is already converted to flat switching with stock SSH enabled on `192.168.33.1`.*
+
+Out-of-the-box Jio/Comtrend JRDU4311 units lock management to VLAN 960 with port isolation and stock SSH disabled. Run the provisioning script from [jio-rmdu-switch-conversion (TUTORIAL.md)](https://github.com/rathneshh/jio-rmdu-switch-conversion/blob/main/TUTORIAL.md) first:
+
+#### Physical Port Layout
+
+```text
+[ Port 1 ] [ Port 2 ] [ Port 3 ] [ Port 4 ] [ Port 5 ] [ Port 6 ] [ Port 7 ]   [ Port 8 ]
+(YELLOW)   (YELLOW)   (YELLOW)   (YELLOW)   (YELLOW)   (YELLOW)   (YELLOW)     (BLUE)
+   |                                                      |                    |
+   +- PC Connect (VLAN 960 on R1.0.33+)                   +- PoE Power IN      +- Active 802.3af/at PoE Out / Data
+```
+
+- **Ports 1–7 (Yellow):** Gigabit Data + Reverse PoE-In (48–54 V 802.3af/at or stock 54 V Jio PoE injector).
+- **Port 8 (Blue):** Gigabit Data + active 48–54 V IEEE 802.3af/at PoE-Out (safe for standard non-PoE PCs/devices via TI eFuse auto-detection; do not connect 24 V passive PoE gear).
+
+#### Cabling & Provisioning
+
+1. Power the unit via PoE injector into **Port 7** (on R1.0.8 firmware, plug PoE power into Ports 2–6 instead).
+2. Connect your Linux PC Ethernet cable to **Port 1** (on R1.0.33+ firmware) or **Port 7 / Port 8** (on R1.0.8 firmware).
+3. Wait **45–60 seconds** for Stock Linux to finish booting, then run:
+   ```sh
+   # [Host PC]
+   sudo apt update && sudo apt install -y python3 python3-pexpect git
+   git clone https://github.com/rathneshh/jio-rmdu-switch-conversion.git ~/jio-rmdu-switch-conversion
+   cd ~/jio-rmdu-switch-conversion
+   chmod +x provision_new_rmdu.py
+   sudo ./provision_new_rmdu.py
+   ```
+4. Select the connected Ethernet adapter when prompted and wait for **`CONVERSION SUCCESSFUL!`** (~35 s reboot).
+
+Step 0 removes VLAN 960 / port isolation, enables flat untagged Gigabit switching, disables TR-069/MQTT, and permanently enables Dropbear SSH (`SSH_ENABLE=1`) on `192.168.33.1`. Once `CONVERSION SUCCESSFUL!` finishes, attach your 3.3 V UART adapter (`38400 8N1`), run `cd ~/jrdu-flash`, and proceed to **Step 1**.
+
+#### Stock Default Credentials
+
+The UART serial console (`38400 8N1`) and Stock Dropbear SSH (`192.168.33.1`) use the default stock credentials below:
 
 | Service | Protocol / Port | Username | Password | Notes |
 |---|---|---|---|---|
@@ -143,9 +177,10 @@ Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` o
 
 ### Step 1 — Back Up Stock NAND & Stage Bootloader (Stock Bank 0)
 
-1. **`[Host PC]` Define your shell helpers once inside `~/jrdu-flash`**, bring up `192.168.33.2/24`, and upload `./jrdu-install.sh` (Stock BusyBox has no `scp` server):
+1. **`[Host PC]` Enter `~/jrdu-flash`, define your shell helpers once**, bring up `192.168.33.2/24`, and upload `./jrdu-install.sh` (Stock BusyBox has no `scp` server):
    ```sh
-   # [Host PC] (stay inside ~/jrdu-flash)
+   # [Host PC]
+   cd ~/jrdu-flash
    IF=<your-eth-if>                        # e.g. enp3s0 or enx... (find with: ip -br link)
    export SSHPASS='YG*vd2!C2DL=LYXn3ni@'   # single quotes required for * and !
    SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
