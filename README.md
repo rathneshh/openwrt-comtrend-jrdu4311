@@ -97,42 +97,11 @@ Verify any `.cr6c` file with:
 
 ---
 
-## Installation Guide (`tools/jrdu-install.sh` + UART/TFTP)
+## Quick Install (Zero-UART via `tools/jrdu-fwkit`)
 
-Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` on `mtd7`), leaving **Stock Bank 1** untouched. Every command below is labeled with where to run it (`[Host PC]`, `[Router — Stock Shell]`, `[Router — <RealTek> UART]`, or `[Router — OpenWrt]`).
+The standalone `tools/jrdu-fwkit` installer flashes OpenWrt to **Bank 2** over Ethernet with **no UART adapter or case opening required**. It automatically detects factory VLAN 960 units, provisions them, backs up `mtd1..mtd11` + `hw.bin` + `boot-cfg` off-device, checks for Bank 2 bad-block remaps, flashes OpenWrt, and verifies the running system at `http://192.168.10.1`.
 
-### Before You Start
-
-- **Hardware**:
-  - **3.3 V TTL USB-UART adapter** connected to UART0 (TX, RX, GND; **3.3 V logic only — never 5 V**). Serial settings: **`38400 8N1`**, flow control **OFF** (`picocom -b 38400 --flow n /dev/ttyUSB0` or `screen /dev/ttyUSB0 38400`).
-  - Power the switch via Reverse-PoE on Ports 1–7 (Yellow) and connect your PC Ethernet cable as shown in the **Physical Port Layout** below (Ports 1–7 Yellow = Gigabit Data + Reverse PoE-In; Port 8 Blue = Gigabit Data + active 48–54 V 802.3af/at PoE-Out, safe for standard non-PoE devices, avoid 24 V passive PoE).
-- **Host PC packages (Ubuntu / Debian)**:
-  ```sh
-  # [Host PC]
-  sudo apt update && sudo apt install -y tftp-hpa openssh-client sshpass iproute2 coreutils picocom
-  ```
-- **Stage all 4 required files into ONE working directory (`~/jrdu-flash`)** and stay in `~/jrdu-flash` for the entire install (no directory hopping):
-  - `jrdu-install.sh` (copied from `tools/jrdu-install.sh`)
-  - `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin`
-  - `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin`
-  - `sha256sums`
-  ```sh
-  # [Host PC]
-  mkdir -p ~/jrdu-flash
-  # Copy tools/jrdu-install.sh and the v1.2.0 release (or built) images into ~/jrdu-flash, then:
-  cd ~/jrdu-flash
-  sha256sum -c --ignore-missing sha256sums
-  ```
-
----
-
-### Step 0 — Unlock & Provision Factory Unit (Required Prerequisite)
-
-> *Skip Step 0 only if your unit is already converted to flat switching with stock SSH enabled on `192.168.33.1`.*
-
-Out-of-the-box Jio/Comtrend JRDU4311 units lock management to VLAN 960 with port isolation and stock SSH disabled. Run the provisioning script from [jio-rmdu-switch-conversion (TUTORIAL.md)](https://github.com/rathneshh/jio-rmdu-switch-conversion/blob/main/TUTORIAL.md) first:
-
-#### Physical Port Layout
+### Prerequisites & Port Layout
 
 ```text
 [ Port 1 ] [ Port 2 ] [ Port 3 ] [ Port 4 ] [ Port 5 ] [ Port 6 ] [ Port 7 ]   [ Port 8 ]
@@ -142,28 +111,41 @@ Out-of-the-box Jio/Comtrend JRDU4311 units lock management to VLAN 960 with port
 ```
 
 - **Ports 1–7 (Yellow):** Gigabit Data + Reverse PoE-In (48–54 V 802.3af/at or stock 54 V Jio PoE injector).
-- **Port 8 (Blue):** Gigabit Data + active 48–54 V IEEE 802.3af/at PoE-Out (safe for standard non-PoE PCs/devices via TI eFuse auto-detection; do not connect 24 V passive PoE gear).
+- **Port 8 (Blue):** Gigabit Data + active 48–54 V IEEE 802.3af/at PoE-Out (safe for standard non-PoE devices via TI eFuse auto-detection; do not connect 24 V passive PoE gear).
+- **Cabling:** Power the unit via PoE injector into **Port 7** (Ports 2–6 on R1.0.8), connect your Linux PC Ethernet cable to **Port 1** (Port 7/8 on R1.0.8), and wait **45–60 seconds** for Stock Linux to boot.
+- **Host PC packages (Ubuntu / Debian):**
+  ```sh
+  sudo apt update && sudo apt install -y python3 python3-pexpect iproute2 openssh-client sshpass
+  ```
 
-#### Cabling & Provisioning
+### One-Command Install
 
-1. Power the unit via PoE injector into **Port 7** (on R1.0.8 firmware, plug PoE power into Ports 2–6 instead).
-2. Connect your Linux PC Ethernet cable to **Port 1** (on R1.0.33+ firmware) or **Port 7 / Port 8** (on R1.0.8 firmware).
-3. Wait **45–60 seconds** for Stock Linux to finish booting, then run:
-   ```sh
-   # [Host PC]
-   sudo apt update && sudo apt install -y python3 python3-pexpect git
-   git clone https://github.com/rathneshh/jio-rmdu-switch-conversion.git ~/jio-rmdu-switch-conversion
-   cd ~/jio-rmdu-switch-conversion
-   chmod +x provision_new_rmdu.py
-   sudo ./provision_new_rmdu.py
-   ```
-4. Select the connected Ethernet adapter when prompted and wait for **`CONVERSION SUCCESSFUL!`** (~35 s reboot).
+Download the `v1.2.0` release files (`*-squashfs-kernel.cr6c`, `*-squashfs-factory.ubi`, `sha256sums`) into one folder (or point directly at `openwrt-jrdu4311/bin/targets/rtl819x/rtl8197f/` from [BUILD.md](BUILD.md)), then run:
 
-Step 0 removes VLAN 960 / port isolation, enables flat untagged Gigabit switching, disables TR-069/MQTT, and permanently enables Dropbear SSH (`SSH_ENABLE=1`) on `192.168.33.1`. Once `CONVERSION SUCCESSFUL!` finishes, attach your 3.3 V UART adapter (`38400 8N1`), run `cd ~/jrdu-flash`, and proceed to **Step 1**.
+```sh
+sudo ./tools/jrdu-fwkit install-openwrt /path/to/release_dir
+```
 
-#### Stock Default Credentials
+Enter the stock `root` password from the table below when prompted (or pass `--stock-password-file <path>` / `JRDU_STOCK_PASS`). Once verified, open **`http://192.168.10.1`** in your browser and set a root password (`passwd` or LuCI `System -> Administration`):
 
-The UART serial console (`38400 8N1`) and Stock Dropbear SSH (`192.168.33.1`) use the default stock credentials below:
+```sh
+ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.10.1 '
+  dmesg | grep -iE "jrdu4311-mac|wdt"
+  cat /sys/class/watchdog/watchdog0/state /sys/class/mtd/mtd9/ecc_failures /sys/class/mtd/mtd9/corrected_bits
+  ubus call jrdu.poe status && ubus call jrdu.switch status
+'
+```
+
+### `tools/jrdu-fwkit` Commands (4 Public Operations)
+
+| Command | Purpose |
+|---|---|
+| `sudo ./tools/jrdu-fwkit install-openwrt <dir>` | End-to-end zero-UART OpenWrt Bank 2 install (auto-provisions VLAN 960, backs up NAND, checks `v2r`/`BBT`, flashes, verifies). |
+| `sudo ./tools/jrdu-fwkit provision` | Convert a factory VLAN 960 unit to flat untagged switching (`192.168.33.1`) with Dropbear SSH enabled (see also [jio-rmdu-switch-conversion](https://github.com/rathneshh/jio-rmdu-switch-conversion/blob/main/TUTORIAL.md)). |
+| `sudo ./tools/jrdu-fwkit backup <out_dir>` | Stream safe off-device backup of `mtd1..mtd11` (skipping `mtd0`), `hw.bin`, `boot-cfg`, and `manifest.json`. |
+| `sudo ./tools/jrdu-fwkit factory-reset --backup-dir <dir>` | Restore `mtd6`, `mtd7`, `mtd8`, `mtd10`, and `hw.bin` from a `manifest.json`-verified backup directory (never touches Bank 0 or bootloaders). |
+
+### Stock Default Credentials
 
 | Service | Protocol / Port | Username | Password | Notes |
 |---|---|---|---|---|
@@ -175,213 +157,22 @@ The UART serial console (`38400 8N1`) and Stock Dropbear SSH (`192.168.33.1`) us
 
 ---
 
-### Step 1 — Back Up Stock NAND & Stage Bootloader (Stock Bank 0)
+## UART Install, Bad-Block Fallback & Recovery
 
-1. **`[Host PC]` Enter `~/jrdu-flash`, define your shell helpers once**, bring up `192.168.33.2/24`, and upload `./jrdu-install.sh` (Stock BusyBox has no `scp` server):
-   ```sh
-   # [Host PC]
-   cd ~/jrdu-flash
-   IF=<your-eth-if>                        # e.g. enp3s0 or enx... (find with: ip -br link)
-   export SSHPASS='YG*vd2!C2DL=LYXn3ni@'   # single quotes required for * and !
-   SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
-   STOCK_SSH="sshpass -e ssh $SSH_OPTS root@192.168.33.1"
-   OWRT_SSH="ssh $SSH_OPTS root@192.168.10.1"
-   OWRT_SCP="scp -O $SSH_OPTS"
-
-   sudo ip link set "$IF" up
-   sudo ip addr replace 192.168.33.2/24 dev "$IF"
-   ping -c 2 192.168.33.1
-
-   $STOCK_SSH 'cat > /tmp/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh' < ./jrdu-install.sh
-   ```
-   *(If you prefer not to use `sshpass`, omit `sshpass -e` from `STOCK_SSH`. If stock SSH is not enabled yet, run `python3 -m http.server 8000` inside `~/jrdu-flash` on `[Host PC]` and `wget -O /tmp/jrdu-install.sh http://192.168.33.2:8000/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh` on `[Router — Stock Shell]`.)*
-
-2. **`[Router — Stock Shell]` Run the read-only pre-flight check:**
-   ```sh
-   # [Router — Stock Shell]
-   /tmp/jrdu-install.sh stock-check
-   ```
-
-3. **`[Host PC]` Stream `mtd1..mtd11` + metadata directly off the switch into `./stock-backup/`** (`mtd1..mtd11` total `101 MiB`, which cannot fit in the switch's 64 MiB RAM `/tmp`; `mtd0` is intentionally skipped because its `< 1 MiB` HW-BCH region panics Stock Linux 3.10 if read from offset `0`):
-   ```sh
-   # [Host PC]
-   mkdir -p ./stock-backup
-
-   $STOCK_SSH 'boot-cfg get_all' > ./stock-backup/boot-cfg-get_all.txt
-   $STOCK_SSH 'cat /proc/mtd'    > ./stock-backup/proc-mtd.txt
-   $STOCK_SSH '[ -f /hw_setting/hw.bin ] && cat /hw_setting/hw.bin' > ./stock-backup/hw.bin || rm -f ./stock-backup/hw.bin
-
-   for i in 1 2 3 4 5 6 7 8 9 10 11; do
-     echo "Streaming mtd${i}..."
-     $STOCK_SSH "/tmp/jrdu-install.sh stock-dump-part $i" > ./stock-backup/mtd${i}.bin
-   done
-
-   # Verify every partition is non-zero and matches /proc/mtd, then record host SHA-256s
-   ls -lh ./stock-backup/
-   (cd ./stock-backup && sha256sum mtd*.bin boot-cfg-get_all.txt proc-mtd.txt > sha256sums && sha256sum -c sha256sums)
-   ```
-
-4. **`[Router — Stock Shell]` Stage `CFG` and reboot** (stops `timelycheck`, sets `bootrstop=1`, `bootcnt=0`, `bootmaxcnt=255`, `is_fw_dual_image=0`, and keeps `bootbank=0` so Stock Bank 1 is never overwritten):
-   ```sh
-   # [Router — Stock Shell]
-   /tmp/jrdu-install.sh stock-stage-prep --backup-confirmed --yes && reboot
-   ```
-
----
-
-### Step 2 — RAM-Boot OpenWrt via `<RealTek>` TFTP
-
-1. **`[Host PC]` Switch `$IF` to `192.168.1.2/24`** (`<RealTek>` listens on `192.168.1.6`):
-   ```sh
-   # [Host PC]
-   sudo ip addr del 192.168.33.2/24 dev "$IF" 2>/dev/null || true
-   sudo ip addr replace 192.168.1.2/24 dev "$IF"
-   ```
-
-2. **`[Router — <RealTek> UART]` Hold `ESC` during boot** until `<RealTek>` appears, then run each line separately:
-   ```text
-   AUTOBURN 0
-   LOADADDR 82000000
-   ```
-
-3. **`[Host PC]` Upload `initramfs-kernel.bin` in binary mode** and confirm `<RealTek>` prints `5,296,592` bytes received (for `v1.2.0`):
-   ```sh
-   # [Host PC]
-   tftp -m binary 192.168.1.6 -c put openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin
-   ```
-
-4. **`[Router — <RealTek> UART]` Boot RAM OpenWrt** (`lzma-loader` automatically quiesces bootloader NIC DMA, so leave Ethernet plugged in):
-   ```text
-   J 82000000
-   ```
-
----
-
-### Step 3 — Flash OpenWrt to Bank 2 (RAM-Booted OpenWrt)
-
-1. **`[Host PC]` Switch `$IF` to `192.168.10.2/24` and copy both files with `$OWRT_SCP`** (`-O` forces legacy SCP for Dropbear under OpenSSH 9+, and `$SSH_OPTS` avoids host-key conflicts between ephemeral `initramfs` and flashed OpenWrt):
-   ```sh
-   # [Host PC]
-   sudo ip addr del 192.168.1.2/24 dev "$IF" 2>/dev/null || true
-   sudo ip addr replace 192.168.10.2/24 dev "$IF"
-   ping -c 2 192.168.10.1
-
-   $OWRT_SCP ./jrdu-install.sh \
-     openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin \
-     root@192.168.10.1:/tmp/
-   ```
-
-2. **`[Router — OpenWrt]` Connect via `$OWRT_SSH` (or UART), verify SHA-256, run safety checks, and flash Bank 2** (flashes `ubi` `mtd9` first and `kernel` `mtd7` last with read-back SHA-256, then warm-reboots back into Stock Bank 0):
-   ```sh
-   # [Router — OpenWrt]
-   sha256sum /tmp/openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin
-   chmod +x /tmp/jrdu-install.sh
-   /tmp/jrdu-install.sh check
-   /tmp/jrdu-install.sh install --yes \
-     /tmp/openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin \
-     60e3eb60d62fe4dc7c274be7a8115c0ee7cf5d0447dd7f303b0b670a7fceee45
-   ```
-   *(Replace the optional SHA-256 argument if you built your own image from source.)*
-
----
-
-### Step 4 — Activate Bank 2 (Stock Bank 0)
-
-1. **`[Host PC]` Switch `$IF` back to `192.168.33.2/24`, re-upload `./jrdu-install.sh`** (the reboot cleared `/tmp`), and clear `SSHPASS`:
-   ```sh
-   # [Host PC] (re-run the Step 1.1 helper exports if you opened a new terminal)
-   sudo ip addr del 192.168.10.2/24 dev "$IF" 2>/dev/null || true
-   sudo ip addr replace 192.168.33.2/24 dev "$IF"
-   ping -c 2 192.168.33.1
-
-   $STOCK_SSH 'cat > /tmp/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh' < ./jrdu-install.sh
-   unset SSHPASS
-   ```
-
-2. **`[Router — Stock Shell]` Activate Bank 2 and reboot** (verifies `cr6c` magic on `linux2` and `hsqs` stub on `rootfs2` before setting `bootbank=1`):
-   ```sh
-   # [Router — Stock Shell]
-   /tmp/jrdu-install.sh stock-activate-bank2 --yes && reboot
-   ```
-
----
-
-### Step 5 — First Boot & Quick Health Check (OpenWrt Bank 2)
-
-1. **`[Host PC]` Switch `$IF` back to `192.168.10.2/24`:**
-   ```sh
-   # [Host PC]
-   sudo ip addr del 192.168.33.2/24 dev "$IF" 2>/dev/null || true
-   sudo ip addr replace 192.168.10.2/24 dev "$IF"
-   ping -c 2 192.168.10.1
-   ```
-
-2. **`[Router — OpenWrt]` Open LuCI at `http://192.168.10.1` or connect via `$OWRT_SSH`**, verify system health, and set a root password:
-
-```sh
-# [Router — OpenWrt]
-dmesg | grep -iE 'jrdu4311-mac|wdt'
-cat /sys/class/watchdog/watchdog0/state
-cat /sys/class/mtd/mtd9/ecc_failures /sys/class/mtd/mtd9/corrected_bits
-for d in eth0 br-lan lan1 lan8; do ip link show "$d"; done
-ubus call jrdu.poe status
-ubus call jrdu.switch status
-passwd
-```
-
-Expected: `jrdu4311-mac` applied factory MAC from `stock-setting2` (or `stock-setting`), `watchdog0/state` = `active`, `mtd9` ECC `0` / `0`, and both `ubus` calls return `"ok": true`. Open **`Status -> Power / PoE`** and **`Network -> Switch Features`** in LuCI.
-
-> **Note:** Once flashed OpenWrt is permanently installed, remove any stale `192.168.10.1` host key with `ssh-keygen -R 192.168.10.1` before using plain `ssh root@192.168.10.1`.
-
----
-
-### Upgrading Existing OpenWrt & Direct RAM-Boot
-
-- **Already on OpenWrt (`v1.0.0` / `v1.1.0`):** Skip Steps 1–4 and use **Subsequent Upgrades** below (`sysupgrade` or LuCI `System -> Backup / Flash Firmware`).
-- **Direct RAM-Boot Recovery (when `bootrstop=1` and Bank 2 are already active):** Run Step 2 to RAM-boot `initramfs-kernel.bin`, then flash directly with `/tmp/jrdu-install.sh install --yes /tmp/...-sysupgrade.bin` without returning to Stock Bank 0.
-
----
-
-### Troubleshooting
-
-| Symptom | Cause & Fix |
-|---|---|
-| `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!` | RAM-booted `initramfs` generates a fresh ephemeral Dropbear host key on each boot; use `$OWRT_SSH` / `$OWRT_SCP` (`$SSH_OPTS`) during install, then run `ssh-keygen -R 192.168.10.1` once permanently flashed. |
-| `scp` fails with `sftp-server: not found` | OpenSSH 9+ defaults to SFTP; use `$OWRT_SCP` (`scp -O ...`) to force legacy SCP with Dropbear. |
-| `scp` fails on Stock Bank 0 | Stock BusyBox has no `scp` server; pipe over `$STOCK_SSH 'cat > /tmp/jrdu-install.sh' < ./jrdu-install.sh` or use HTTP. |
-| `<RealTek>` does not catch `ESC` | Confirm `38400 8N1` with **flow control OFF**, check TX/RX wiring, and confirm `bootrstop=1` was set in Step 1. |
-| TFTP times out or stalls | Confirm host IP is `192.168.1.2/24` on Sockets 1–7, use `-m binary`, and allow UDP port 69 in host firewall (`ufw`). |
-| `jrdu-install.sh check` / `install` aborts | Intentional safety gate — nothing was written to flash. Read the `ERR:` message (e.g., run `stock-stage-prep` if `CFG` is not `maxcnt=0xff, dual=0x00`). |
+Need manual UART/TFTP installation, `<RealTek>` recovery, or hit a Bank 2 `v2r`/`BBT` bad-block remap? See **[INSTALL-UART.md](INSTALL-UART.md)**.
 
 ---
 
 ## Subsequent Upgrades
 
-Upgrade from OpenWrt using standard `sysupgrade` (or LuCI `System -> Backup / Flash Firmware`):
+Upgrade an existing OpenWrt installation using LuCI (`System -> Backup / Flash Firmware`) or CLI:
 
 ```sh
-sysupgrade -T /tmp/sysupgrade.bin
-sysupgrade /tmp/sysupgrade.bin
+sysupgrade -T /tmp/openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin
+sysupgrade /tmp/openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin
 ```
 
 `platform.sh` enforces `kernel` (`mtd7`) bad-block == `0`, `stock-rootfs2-stub` (`mtd8ro`) `sum16 == 0`, UBI-first / kernel-last ordering, read-back SHA-256 verification, and safe halt on write failure without rebooting.
-
----
-
-## Recovery
-
-- **Boot RAM OpenWrt from `<RealTek>`**: hold `ESC` at boot -> `AUTOBURN 0` -> `LOADADDR 82000000` -> TFTP `initramfs-kernel.bin` to `192.168.1.6` -> `J 82000000`.
-- **Temporarily boot Stock Bank 1 from `<RealTek>` (read-only flash read to RAM)**:
-
-```text
-NANDR 800010 a0a00000 1a900a
-EW B8010028 0
-EW B8010000 0
-EW B801002C FFFFFFFF
-J 80a00000
-```
-
-Answer `y` when `NANDR` prompts. From Stock Bank 1 you can run `boot-cfg set_bank 0 && boot-cfg set_cnt 0 && reboot` to revert permanently to Stock Bank 0.
 
 ---
 
@@ -393,4 +184,5 @@ Answer `y` when `NANDR` prompts. From Stock Bank 1 you can run `boot-cfg set_ban
 
 ## License
 
-All patches, scripts, and packages in this repository are licensed under **GPL-2.0-only** (see [LICENSE](LICENSE)).
+- **OpenWrt port (`patches/`, `config/`, `tools/jrdu-install.sh`, `tools/mkcr6c.py`, `tools/host_poe_ro_test.c`):** licensed under **GPL-2.0-only** (see [LICENSE](LICENSE)).
+- **Standalone installer (`tools/jrdu-fwkit` and `tools/jrdu_fwkit/`):** licensed under **PolyForm-Noncommercial-1.0.0** (see [tools/jrdu_fwkit/LICENSE](tools/jrdu_fwkit/LICENSE)). For commercial licensing inquiries, please open an issue on this repository.
