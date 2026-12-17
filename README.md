@@ -4,6 +4,8 @@ Mainline-oriented OpenWrt (Linux 6.18.41) port for the **Comtrend / Jio JRDU4311
 
 > **Safety Notice:** Installing custom firmware overwrites **Bank 2** (`kernel` at `0x03000000` and `ubi` at `0x04000000..0x05000000`), leaving **Stock Bank 1** (`0x00000000..0x02800000`) and all factory bootloader/calibration partitions **read-only and untouched**. Always back up all NAND partitions off-device before changing flash or bootloader configuration.
 
+**Jump to:** [Features](#hardware--verified-features-v120) · [Limitations](#known-limitations--safety-warnings) · [Build from Source](#building-from-source) · [Checksums](#v120-reference-image-checksums) · [Quick Install (Zero-UART)](#quick-install-zero-uart-via-toolsjrdu-fwkit) · [Stock Credentials](#stock-default-credentials) · [UART & Recovery](#uart-install-bad-block-fallback--recovery) · [Upgrades](#subsequent-upgrades) · [Credits](#credits--acknowledgments) · [License](#license)
+
 ---
 
 ## Hardware & Verified Features (v1.2.0)
