@@ -1,6 +1,6 @@
 # Building JRDU4311 OpenWrt from Scratch on Ubuntu (22.04 / 24.04)
 
-This guide builds OpenWrt (Linux `6.18.41`, `v1.2.0` — Factory MAC, RTL8370MB Switch Offload, & LuCI Switch Features) for the **Comtrend / Jio JRDU4311** completely from scratch on **Ubuntu 22.04 LTS** or **Ubuntu 24.04 LTS**, producing a standalone binaries directory ready for `rmdu-fwkit install-openwrt <binaries_dir>`.
+This guide builds OpenWrt (Linux `6.18.41`, `v1.2.0` — Factory MAC, RTL8370MB Switch Offload, & LuCI Switch Features) for the **Comtrend / Jio JRDU4311** completely from scratch on **Ubuntu 22.04 LTS** or **Ubuntu 24.04 LTS**, producing standalone firmware images ready for installation via `tools/jrdu-install.sh` (see [README.md](README.md)) or `sysupgrade`.
 
 ---
 
@@ -221,8 +221,4 @@ cp -v \
   ~/jrdu4311-binaries/
 ```
 
-Proceed to install over Ethernet with `rmdu-fwkit`:
-
-```sh
-./rmdu-fwkit install-openwrt ~/jrdu4311-binaries
-```
+Proceed to install on the JRDU4311 following the step-by-step **`tools/jrdu-install.sh` + UART/TFTP Installation Guide** in [README.md](README.md), or upgrade an existing OpenWrt installation via `sysupgrade` / LuCI (`System -> Backup / Flash Firmware`).
