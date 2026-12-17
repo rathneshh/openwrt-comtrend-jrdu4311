@@ -1,6 +1,6 @@
 # Building JRDU4311 OpenWrt from Scratch on Ubuntu (22.04 / 24.04)
 
-This guide builds OpenWrt (Linux `6.18.41`, `v1.2.0-prep` — Factory MAC, RTL8370MB Switch Offload, & LuCI Switch Features) for the **Comtrend / Jio JRDU4311** completely from scratch on **Ubuntu 22.04 LTS** or **Ubuntu 24.04 LTS**, producing a standalone binaries directory ready for `rmdu-fwkit install-openwrt <binaries_dir>`.
+This guide builds OpenWrt (Linux `6.18.41`, `v1.2.0` — Factory MAC, RTL8370MB Switch Offload, & LuCI Switch Features) for the **Comtrend / Jio JRDU4311** completely from scratch on **Ubuntu 22.04 LTS** or **Ubuntu 24.04 LTS**, producing a standalone binaries directory ready for `rmdu-fwkit install-openwrt <binaries_dir>`.
 
 ---
 
@@ -196,17 +196,17 @@ print(f"factory.ubi OK: {len(b)} bytes ({len(b)//131072} PEBs)")
 '
 ```
 
-### Reference Artifacts (v1.1.0)
+### Reference Artifacts (v1.2.0)
 
-| Artifact | Purpose | Reference Size |
+| Artifact | Purpose | Reference Size & SHA-256 |
 |---|---|---|
-| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c` | Bank 2 `cr6c` kernel (`mtd6` / `kernel`) | `2,186,946` B (`7e892a04...9c241f1bb`) |
-| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-factory.ubi` | Initial Bank 2 UBI (`mtd7` `+0xA00000` / `ubi`) | `3,407,872` B (`26` PEBs, `0bb05f08...7ec4904659`) |
-| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-rootfs.squashfs` | RootFS SquashFS image | `3,029,176` B (`ab09eaee...0de8d2f70c`) |
-| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin` | LuCI / `sysupgrade` tar archive | `5,222,675` B (`ef71d939...33febd9c68`) |
-| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin` | UART / TFTP RAM-boot recovery image | `4,977,360` B (`19e8713a...5e569d977d`) |
+| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c` | Bank 2 `cr6c` kernel (`mtd6` / `kernel`) | `2,204,802` B (`6277d2aa3b0316bd498d3b3c95f96e2681ca820027624fdad69ce4d12378b571`) |
+| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-factory.ubi` | Initial Bank 2 UBI (`mtd7` `+0xA00000` / `ubi`) | `3,801,088` B (`29` PEBs, `4c4f3022830c9cca35f0f6f7074cd5b4bf708f559b0a0da343cba086d04e458e`) |
+| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-rootfs.squashfs` | RootFS SquashFS image | `3,362,048` B (`b07dcd7e6ca0450a57a9f7e8f301b81a1277c91af9eb593269a7aead2d22c5e0`) |
+| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin` | LuCI / `sysupgrade` tar archive | `5,581,075` B (`60e3eb60d62fe4dc7c274be7a8115c0ee7cf5d0447dd7f303b0b670a7fceee45`) |
+| `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin` | UART / TFTP RAM-boot recovery image | `5,296,592` B (`58d7a6d860e1e7b7681751c6cd6089ef690aa4dc7a4fee4c82006f8a08f2fd21`) |
 
-> **Note on clean rebuild verification:** Reference sizes and SHA-256 digests above are from the verified `v1.1.0` clean from-scratch Ubuntu build (`patches/01`..`09`) and will be updated for `v1.2.0` (`patches/01`..`15`) after the clean `v1.2.0` build passes. Always verify your build using its own `sha256sums`, `mkcr6c.py verify` (`sum16 == 0`), and the `UBI#`/`UBI!` check above, as timestamps or host compression variance can alter exact digests across build environments.
+> **Note on clean rebuild verification:** Reference sizes and SHA-256 digests above are from a verified clean from-scratch Ubuntu build (`patches/01`..`15`, `sha256sum -c sha256sums` 10/10 OK, `mkcr6c.py verify` `sum16=0x0` round-trip byte-identical) and flashed `sysupgrade` hardware smoke test. Always verify your build using its own `sha256sums`, `mkcr6c.py verify` (`sum16 == 0`), and the `UBI#`/`UBI!` check above, as timestamps or host compression variance can alter exact digests across build environments.
 
 Copy the binaries into a standalone release directory (or pass `bin/targets/rtl819x/rtl8197f/` directly):
 

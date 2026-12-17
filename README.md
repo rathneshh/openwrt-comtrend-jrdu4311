@@ -1,4 +1,4 @@
-# OpenWrt for Comtrend JRDU4311 (v1.2.0-prep — Factory MAC, Switch Offload & LuCI Switch Features)
+# OpenWrt for Comtrend JRDU4311 (v1.2.0 — Factory MAC, Switch Offload & LuCI Switch Features)
 
 Mainline-oriented OpenWrt (Linux 6.18.41) port for the **Comtrend / Jio JRDU4311** 8-port Gigabit PoE switch (RTL8197FH SoC, 64 MiB DDR2, 128 MiB Macronix MX35LF1GE4AB SPI-NAND, RTL8370MB-CG external switch, TI MSP430 reverse-PoE controller).
 
@@ -6,7 +6,7 @@ Mainline-oriented OpenWrt (Linux 6.18.41) port for the **Comtrend / Jio JRDU4311
 
 ---
 
-## Hardware & Verified Features (v1.2.0-prep)
+## Hardware & Verified Features (v1.2.0)
 
 - **SoC / Memory / Serial**: Realtek RTL8197FH (`mipsel_24kc`), 64 MiB DDR2, UART0 (`38400 8N1`).
 - **Networking (DSA) & Factory MAC**: `eth0` conduit to RTL8370MB-CG (`0x6368`) external port 9 (`rtl8_4t` trailer tagging, RGMII, RLDP disabled) exposing `lan1`..`lan8` in `br-lan` (`192.168.10.1/24`, STP `forward_delay=4`), `ethtool`, `iperf3`. At early preinit, `/usr/bin/jrdu-mac-ro` reads the unit's factory MAC from read-only `stock-setting2` (falling back to `stock-setting`, then the DT fallback `02:4a:52:44:55:01`) and applies it to `eth0` and `lan1..lan8` so multiple JRDU4311 switches coexist without MAC collisions.
@@ -78,13 +78,13 @@ gcc -O2 -Wall -Wextra -Werror -Iopenwrt-jrdu4311 tools/host_poe_ro_test.c -o /tm
 /tmp/host_poe_ro_test && rm -f /tmp/host_poe_ro_test
 ```
 
-### v1.1.0 Reference Image Checksums
+### v1.2.0 Reference Image Checksums
 
-- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin`: `4,977,360` B (`0x004bf2d0`), SHA-256 `19e8713ac58c86829864e55052f8f7265d8ea0ce18b00e11c11cc85e569d977d`
-- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin`: `5,222,675` B (`0x004fb113`), SHA-256 `ef71d93952da9e518af24e884619f57cac79122d172795b7744b1133febd9c68`
-- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c`: `2,186,946` B (`0x00215ec2`, payload `2,186,930` B / `0x215eb2`), SHA-256 `7e892a04bbd6ba6695093c53e906517ac17e6053ed6b68588292eb99c241f1bb`
-- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-rootfs.squashfs`: `3,029,176` B (`0x002e38b8`), SHA-256 `ab09eaee5127d52085daa06262cf4461de477343c84964a639a8bf0de8d2f70c`
-- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-factory.ubi`: `3,407,872` B (`26` PEBs), SHA-256 `0bb05f0882969ebf3b6dbb5b4413f4d1abfb297874d4003c17a9b07ec4904659`
+- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin`: `5,296,592` B (`0x0050d1d0`), SHA-256 `58d7a6d860e1e7b7681751c6cd6089ef690aa4dc7a4fee4c82006f8a08f2fd21`
+- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin`: `5,581,075` B (`0x00552913`), SHA-256 `60e3eb60d62fe4dc7c274be7a8115c0ee7cf5d0447dd7f303b0b670a7fceee45`
+- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c`: `2,204,802` B (`0x0021a482`, payload `2,204,786` B / `0x21a472`, `sum16=0x0`), SHA-256 `6277d2aa3b0316bd498d3b3c95f96e2681ca820027624fdad69ce4d12378b571`
+- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-rootfs.squashfs`: `3,362,048` B (`0x00334d00`), SHA-256 `b07dcd7e6ca0450a57a9f7e8f301b81a1277c91af9eb593269a7aead2d22c5e0`
+- `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-factory.ubi`: `3,801,088` B (`29` PEBs), SHA-256 `4c4f3022830c9cca35f0f6f7074cd5b4bf708f559b0a0da343cba086d04e458e`
 
 Verify any `.cr6c` file with:
 
@@ -92,7 +92,7 @@ Verify any `.cr6c` file with:
 ./tools/mkcr6c.py verify openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-kernel.cr6c
 ```
 
-> Verified in clean from-scratch Ubuntu builds for `v1.1.0` (`patches/01`..`09`). `v1.2.0` (`patches/01`..`15`) reference checksums will be added after the clean from-scratch `v1.2.0` build completes. Always validate your build against its own `sha256sums`, `mkcr6c.py verify`, and `UBI#`/`UBI!` checks.
+> Verified in a clean from-scratch Ubuntu build (`patches/01`..`15`) and a flashed `sysupgrade` hardware smoke test (confirming factory MAC extraction, active `rtl819x-wdt`, `mtd9` `0/0` ECC errors, `jrdu.switch` and `jrdu.poe` `ubus` status). Always validate your build against its own `sha256sums`, `mkcr6c.py verify`, and `UBI#`/`UBI!` checks.
 
 ---
 
