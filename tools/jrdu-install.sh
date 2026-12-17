@@ -23,8 +23,26 @@ note() {
 	echo "==> $*"
 }
 
+have_cmd() {
+	local cmd="$1" old_ifs d
+	case "$cmd" in
+		*/*) [ -x "$cmd" ] && [ ! -d "$cmd" ]; return $? ;;
+	esac
+	old_ifs="$IFS"
+	IFS=:
+	for d in $PATH; do
+		[ -z "$d" ] && d="."
+		if [ -x "$d/$cmd" ] && [ ! -d "$d/$cmd" ]; then
+			IFS="$old_ifs"
+			return 0
+		fi
+	done
+	IFS="$old_ifs"
+	return 1
+}
+
 hash_file() {
-	if command -v sha256sum >/dev/null 2>&1; then
+	if have_cmd sha256sum; then
 		sha256sum "$1" | awk '{print $1}'
 	else
 		md5sum "$1" | awk '{print $1}'
@@ -32,7 +50,7 @@ hash_file() {
 }
 
 hash_algo() {
-	if command -v sha256sum >/dev/null 2>&1; then
+	if have_cmd sha256sum; then
 		echo "sha256"
 	else
 		echo "md5"
@@ -71,12 +89,12 @@ read_hex_u32_be() {
 }
 
 find_mtd_by_name() {
-	# Exact match on quoted /proc/mtd partition name
-	grep -E "\"$1\"$" /proc/mtd | head -n 1 | sed -n 's/^mtd\([0-9][0-9]*\):.*/\1/p'
+	# Exact match on quoted /proc/mtd partition name (BRE only: Stock BusyBox grep has no -E)
+	grep "\"$1\"$" /proc/mtd | head -n 1 | sed -n 's/^mtd\([0-9][0-9]*\):.*/\1/p'
 }
 
 require_stock_env() {
-	command -v boot-cfg >/dev/null 2>&1 || die "boot-cfg not found (are you running stock Bank 0?)"
+	have_cmd boot-cfg || die "boot-cfg not found (are you running stock Bank 0?)"
 	grep -q '"linux2"$' /proc/mtd || die "stock mtd 'linux2' not found in /proc/mtd"
 	grep -q '"rootfs2"$' /proc/mtd || die "stock mtd 'rootfs2' not found in /proc/mtd"
 	grep -q '"CFG"$' /proc/mtd || die "stock mtd 'CFG' not found in /proc/mtd"
@@ -220,8 +238,8 @@ require_owrt_env() {
 		*" comtrend,jrdu4311 "*) ;;
 		*) die "unexpected board compatible: '$compat'" ;;
 	esac
-	command -v rtl819x-sum16 >/dev/null 2>&1 || die "missing /usr/bin/rtl819x-sum16"
-	command -v sysupgrade >/dev/null 2>&1 || die "missing sysupgrade"
+	have_cmd rtl819x-sum16 || die "missing /usr/bin/rtl819x-sum16"
+	have_cmd sysupgrade || die "missing sysupgrade"
 }
 
 check_owrt_partitions() {

@@ -163,6 +163,8 @@ Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` o
    # [Host PC]
    mkdir -p ~/jrdu4311-stock-backup
    SSH="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.33.1"
+   # Tip: to avoid typing the stock root password for each partition, install sshpass and use:
+   # export SSHPASS='<stock-root-password>'; SSH="sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.33.1"
 
    $SSH 'boot-cfg get_all' > ~/jrdu4311-stock-backup/boot-cfg-get_all.txt
    $SSH 'cat /proc/mtd'    > ~/jrdu4311-stock-backup/proc-mtd.txt
