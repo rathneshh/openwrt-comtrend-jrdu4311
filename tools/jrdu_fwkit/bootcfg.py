@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Boot configuration (hwbt / boot-cfg) read and parse helpers."""
 from __future__ import annotations
 

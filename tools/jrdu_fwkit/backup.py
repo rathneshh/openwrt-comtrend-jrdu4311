@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Safe off-device Stock NAND backup (mtd1..mtd11 + hw.bin + boot-cfg, skipping mtd0)."""
 from __future__ import annotations
 

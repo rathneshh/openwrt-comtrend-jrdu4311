@@ -8,3 +8,5 @@
 dl/
 build/
 out/
+__pycache__/
+*.py[cod]

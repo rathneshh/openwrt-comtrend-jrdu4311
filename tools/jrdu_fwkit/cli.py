@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """CLI entry point for standalone jrdu-fwkit (strictly 4 public commands)."""
 from __future__ import annotations
 

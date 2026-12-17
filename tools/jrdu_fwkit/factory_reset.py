@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Manifest-verified stock factory-reset (restores mtd6/7/8/10 + hw.bin from user backup)."""
 from __future__ import annotations
 

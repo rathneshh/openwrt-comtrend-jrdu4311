@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Terminal output helpers (colour, prompts, status lines)."""
 from __future__ import annotations
 

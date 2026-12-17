@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Internal host network alias and temporary VLAN 960 helpers (auto-cleaned on exit)."""
 from __future__ import annotations
 

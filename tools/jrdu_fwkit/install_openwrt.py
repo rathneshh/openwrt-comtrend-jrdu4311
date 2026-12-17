@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Zero-UART sealed-box OpenWrt Bank 2 installer over Ethernet."""
 from __future__ import annotations
 

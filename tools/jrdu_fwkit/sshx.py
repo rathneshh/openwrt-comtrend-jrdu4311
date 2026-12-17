@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Credential-free SSH transport to Stock Bank 0 and OpenWrt on the JRDU4311.
 
 Stock passwords are NEVER hardcoded: they come exclusively from --stock-password-file,

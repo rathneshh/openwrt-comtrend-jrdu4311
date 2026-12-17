@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Checksums used by Realtek U-Boot validation and general file hashing."""
 from __future__ import annotations
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Flash layout and safety allow-lists for the Comtrend JRDU4311 (128 MiB SPI-NAND)."""
 from __future__ import annotations
 

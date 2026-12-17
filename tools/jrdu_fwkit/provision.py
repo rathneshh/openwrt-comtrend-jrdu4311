@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Factory VLAN 960 -> flat untagged switching + Dropbear SSH provisioner.
 
 pexpect is imported lazily inside run_provision() so backup, factory-reset, and
