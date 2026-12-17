@@ -363,7 +363,7 @@ def run_install_openwrt(
         if not report.compatible:
             ui.err("Aborting safely before any backup or flash write.")
             return False
-        is_r108_mode = report.experimental_r108 and report.fw_profile == "r108"
+        skip_maxcnt = report.experimental_r108 and not report.maxcnt_supported
 
         # v2r (0x100000) & BBT (0x160000) gate via seekable /dev/mtdblock0 (>= 1 MiB only, never < 1 MiB)
         v2r_bytes = sw.read_bytes("dd if=/dev/mtdblock0 bs=2048 skip=512 count=2 2>/dev/null", timeout=30)
@@ -448,8 +448,8 @@ def run_install_openwrt(
 
         ui.step(6, "Updating CFG via boot-cfg and rebooting into Bank 2")
         sw.run("killall timelycheck 2>/dev/null || true", timeout=15, mutating=True)
-        if is_r108_mode:
-            ui.warn("Experimental R1.0.8 mode: skipping `boot-cfg set_boot_max_cnt 255` (relying on `set_fw_dual 0`).")
+        if skip_maxcnt:
+            ui.warn("Experimental legacy boot-cfg mode: skipping `boot-cfg set_boot_max_cnt 255` (relying on `set_fw_dual 0`).")
             bcfg_cmds: tuple[str, ...] = (
                 "boot-cfg set_bootrstop 1",
                 "boot-cfg set_cnt 0",
@@ -510,6 +510,6 @@ def run_install_openwrt(
             ui.ok(f"Backup dir  : {bdir} (manifest.json)")
             if mtd4_sha:
                 ui.ok(f"mtd4 (boot2): SHA-256 {mtd4_sha}")
-            if is_r108_mode:
-                ui.warn("R1.0.8 verification: please confirm 12 consecutive reboots stay on OpenWrt (bootcnt > 10) and report the result + mtd4.bin SHA-256 above.")
+            if skip_maxcnt:
+                ui.warn("Legacy boot-cfg verification: please confirm 12 consecutive reboots stay on OpenWrt (bootcnt > 10) and report the result + mtd4.bin SHA-256 above.")
         return ok

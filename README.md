@@ -105,7 +105,7 @@ The standalone `tools/jrdu-fwkit` installer flashes OpenWrt to **Bank 2** over E
 
 > **Tested Reference Unit & Compatibility Warning:**
 > `tools/jrdu-fwkit install-openwrt` has **only been hardware-verified on units matching the exact reference hardware and stock `R1.0.33` firmware profile below**.
-> - **Stock `R1.0.8` is blocked by default:** Its `/bin/boot-cfg` binary lacks `get_boot_max_cnt` / `set_boot_max_cnt` (default `bootmaxcnt=10`). An opt-in, not-yet-hardware-verified **`--experimental-r108`** mode (`sudo ./tools/jrdu-fwkit install-openwrt --experimental-r108 /path/to/release_dir`) skips `boot-cfg set_boot_max_cnt 255` and relies on `boot-cfg set_fw_dual 0`. Always run `sudo ./tools/jrdu-fwkit check` first; if your unit is flagged `UNVERIFIED` for any other reason, do **not** run zero-UART install — use [INSTALL-UART.md](INSTALL-UART.md) (after backing up NAND) or open a GitHub issue with your `check` output.
+> - **Stock `R1.0.8` and intermediate pre-`R1.0.33` builds are blocked by default:** Their `/bin/boot-cfg` binary lacks `get_boot_max_cnt` / `set_boot_max_cnt` (default `bootmaxcnt=10`). An opt-in, not-yet-hardware-verified **`--experimental-r108`** mode (`sudo ./tools/jrdu-fwkit install-openwrt --experimental-r108 /path/to/release_dir`) covers both `R1.0.8` and intermediate pre-`R1.0.33` stock builds (e.g. mid-2024) by skipping `boot-cfg set_boot_max_cnt 255` and relying on `boot-cfg set_fw_dual 0`. Always run `sudo ./tools/jrdu-fwkit check` first; if your unit is flagged `UNVERIFIED` for any other reason, do **not** run zero-UART install — use [INSTALL-UART.md](INSTALL-UART.md) (after backing up NAND) or open a GitHub issue with your `check` output.
 
 | Marker | Verified Reference Profile (`jrdu-fwkit` Tested) |
 |---|---|
@@ -134,8 +134,9 @@ The standalone `tools/jrdu-fwkit` installer flashes OpenWrt to **Bank 2** over E
   sudo apt update && sudo apt install -y python3 python3-pexpect iproute2 openssh-client sshpass
   ```
 
-> **Stock `R1.0.8` (Experimental):**
-> - **Cabling differs on `R1.0.8`:** Power the unit via PoE-in on **Ports 2–6** and connect your Linux PC Ethernet cable to **Port 7 or Port 8**.
+> **Stock `R1.0.8` & Pre-`R1.0.33` Legacy `boot-cfg` (Experimental):**
+> - **Applies to:** Both `R1.0.8` (Jan 2024) and intermediate pre-`R1.0.33` stock builds (e.g. mid-2024) whose `/bin/boot-cfg` lacks `set_boot_max_cnt` (bootloader `SDK3414B-v1.1` still required).
+> - **Cabling differs on `R1.0.8`:** Power the unit via PoE-in on **Ports 2–6** and connect your Linux PC Ethernet cable to **Port 7 or Port 8** (intermediate builds with `SSH_ENABLE` use standard `R1.0.33+` cabling).
 > - **Opt-in install:** Preview compatibility with `sudo ./tools/jrdu-fwkit check --experimental-r108`, then install with `sudo ./tools/jrdu-fwkit install-openwrt --experimental-r108 /path/to/release_dir`. This skips `boot-cfg set_boot_max_cnt 255` and relies on `boot-cfg set_fw_dual 0`.
 > - **Never cross-flash `hw.bin`** between `R1.0.8` and `R1.0.33` units (`hw.bin` is incompatible across stock branches; always restore only a unit's own backed-up `hw.bin`).
 > - If you test `--experimental-r108`, please confirm **12 consecutive reboots** stay on OpenWrt (past `bootmaxcnt=10`) and report the result along with your backed-up `mtd4.bin` SHA-256.

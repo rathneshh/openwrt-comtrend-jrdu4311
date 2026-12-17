@@ -8,10 +8,13 @@ from dataclasses import dataclass
 from . import bootcfg, hostnet, sshx, ui
 from .partitions import PARTITIONS, STOCK_PART_NAMES
 
+EXPECTED_BOOTVER = "SDK3414B-v1.1"
+
 REFERENCE_PROFILE = {
     "hardware": "Comtrend JRDU4311 (RTL8197FH, 64 MiB DDR2, MX35LF1GE4AB 128 MiB NAND, RTL8370MB-CG)",
     "stock_kernel": "3.10.90",
-    "stock_fw": "R1.0.33+ (flash get SSH_ENABLE supported)",
+    "stock_fw": "R1.0.33+ (SSH_ENABLE + boot-cfg get_boot_max_cnt)",
+    "bootver": EXPECTED_BOOTVER,
     "boot_cfg": "/bin/boot-cfg supports get_boot_max_cnt / set_boot_max_cnt",
     "mtd_layout": "12 stock partitions (mtd0..mtd11, 128 KiB eraseblock)",
     "running_bank": "Bank 0 (root=/dev/mtdblock3)",
@@ -33,6 +36,8 @@ class CompatReport:
     fw_profile: str
     nand_info: str = ""
     experimental_r108: bool = False
+    maxcnt_supported: bool = True
+    bootver: str = ""
 
 
 def parse_proc_mtd(mtd_text: str) -> dict[str, tuple[int, int]]:
@@ -65,6 +70,12 @@ def parse_kernel_release(
     return "unknown"
 
 
+def parse_bootver(bootcfg_all_out: str) -> str:
+    """Extract bootver string from `boot-cfg get_all` output."""
+    m = re.search(r"^\s*bootver\s*=\s*([^\s(]+)", bootcfg_all_out or "", re.M)
+    return m.group(1).strip() if m else ""
+
+
 def evaluate_compat(
     *,
     uname_r: str = "",
@@ -88,33 +99,7 @@ def evaluate_compat(
     kern_ok = "3.10.90" in kern
     rows.append(CompatCheckRow("Stock kernel", kern, REFERENCE_PROFILE["stock_kernel"], kern_ok))
 
-    # 2. Stock firmware profile (R1.0.33+ vs R1.0.8)
-    ver_line = ""
-    for ln in etc_version.splitlines():
-        s = ln.strip()
-        if s:
-            ver_line = s
-            break
-    if "SSH_ENABLE=" in ssh_enable_out:
-        fw_profile = "r1033"
-        fw_detected = f"R1.0.33+ ({ver_line or 'SSH_ENABLE present'})"
-        fw_ok = True
-    elif "R1.0.8" in etc_version or "2024" in ver_line or "PORT_VLAN_TRUNK=" in trunk_out:
-        fw_profile = "r108"
-        if experimental_r108:
-            fw_detected = f"R1.0.8 / legacy ({ver_line or 'SSH_ENABLE absent'}) [experimental opt-in]"
-            fw_ok = True
-        else:
-            fw_detected = f"R1.0.8 / legacy ({ver_line or 'SSH_ENABLE absent'})"
-            fw_ok = False
-    else:
-        fw_profile = "unknown"
-        fw_detected = f"unknown ({ver_line or 'no /etc/version'})"
-        fw_ok = False
-    r108_opt_in = experimental_r108 and fw_profile == "r108"
-    rows.append(CompatCheckRow("Stock firmware", fw_detected, REFERENCE_PROFILE["stock_fw"], fw_ok))
-
-    # 3. boot-cfg get_boot_max_cnt / set_boot_max_cnt support (read-only probe)
+    # Pre-probe boot-cfg capabilities & bootver so firmware classification is accurate
     maxcnt_supported = (
         bootcfg_maxcnt_rc == 0
         and "usage:" not in bootcfg_maxcnt_out.lower()
@@ -125,21 +110,57 @@ def evaluate_compat(
         get_all_ok = True
     except RuntimeError:
         get_all_ok = False
+    bootver = parse_bootver(bootcfg_all_out)
+    bootver_ok = bootver == EXPECTED_BOOTVER
+
+    # 2. Stock firmware profile (R1.0.33+ vs pre-R1.0.33 legacy boot-cfg vs R1.0.8)
+    ver_line = ""
+    for ln in etc_version.splitlines():
+        s = ln.strip()
+        if s:
+            ver_line = s
+            break
+    has_ssh_enable = "SSH_ENABLE=" in ssh_enable_out
+    if has_ssh_enable and maxcnt_supported:
+        fw_profile = "r1033"
+        fw_detected = f"R1.0.33+ ({ver_line or 'SSH_ENABLE + maxcnt present'})"
+        fw_ok = True
+    elif has_ssh_enable and not maxcnt_supported:
+        fw_profile = "r10x_legacy_bootcfg"
+        suffix = " [experimental opt-in]" if experimental_r108 else ""
+        fw_detected = f"pre-R1.0.33 (legacy boot-cfg; {ver_line or 'SSH_ENABLE present'}){suffix}"
+        fw_ok = experimental_r108
+    elif "R1.0.8" in etc_version or "2024" in ver_line or "PORT_VLAN_TRUNK=" in trunk_out:
+        fw_profile = "r108"
+        suffix = " [experimental opt-in]" if experimental_r108 else ""
+        fw_detected = f"R1.0.8 / legacy ({ver_line or 'SSH_ENABLE absent'}){suffix}"
+        fw_ok = experimental_r108
+    else:
+        fw_profile = "unknown"
+        fw_detected = f"unknown ({ver_line or 'no /etc/version'})"
+        fw_ok = False
+    legacy_opt_in = experimental_r108 and fw_profile in ("r108", "r10x_legacy_bootcfg")
+    rows.append(CompatCheckRow("Stock firmware", fw_detected, REFERENCE_PROFILE["stock_fw"], fw_ok))
+
+    # 3. Bootloader version (must match SDK3414B-v1.1 even under --experimental-r108)
+    rows.append(CompatCheckRow("Bootloader ver", bootver or "missing", REFERENCE_PROFILE["bootver"], bootver_ok))
+
+    # 4. boot-cfg get_all + get_boot_max_cnt / set_boot_max_cnt support
     if maxcnt_supported and get_all_ok:
         bcfg_ok = True
         bcfg_det = f"OK ({bootcfg_maxcnt_out.strip().splitlines()[0]})"
-    elif r108_opt_in and get_all_ok:
+    elif legacy_opt_in and get_all_ok:
         bcfg_ok = True
         bcfg_det = "get_all OK; get_boot_max_cnt absent (skipped under --experimental-r108)"
     elif not get_all_ok:
         bcfg_ok = False
-        bcfg_det = "boot-cfg get_all format mismatch"
+        bcfg_det = "boot-cfg get_all format mismatch (missing required fields)"
     else:
         bcfg_ok = False
-        bcfg_det = "MISSING get_boot_max_cnt/set_boot_max_cnt (typical on R1.0.8)"
+        bcfg_det = "MISSING get_boot_max_cnt/set_boot_max_cnt (legacy boot-cfg)"
     rows.append(CompatCheckRow("boot-cfg CLI", bcfg_det, REFERENCE_PROFILE["boot_cfg"], bcfg_ok))
 
-    # 4. Exact 12-partition /proc/mtd layout
+    # 5. Exact 12-partition /proc/mtd layout
     parsed_mtd = parse_proc_mtd(proc_mtd)
     mismatches = [
         name for name in STOCK_PART_NAMES
@@ -149,7 +170,7 @@ def evaluate_compat(
     mtd_det = f"{len(parsed_mtd)}/12 exact match" if mtd_ok else f"mismatch on {', '.join(mismatches[:4])}"
     rows.append(CompatCheckRow("/proc/mtd", mtd_det, REFERENCE_PROFILE["mtd_layout"], mtd_ok))
 
-    # 5. Running Bank 0
+    # 6. Running Bank 0
     m = re.search(r"root=/dev/mtdblock(\d+)", cmdline)
     bank_det = f"root=/dev/mtdblock{m.group(1)}" if m else (cmdline.strip()[:40] or "unknown")
     bank_ok = bool(m and m.group(1) == "3")
@@ -161,7 +182,9 @@ def evaluate_compat(
         compatible=compatible,
         fw_profile=fw_profile,
         nand_info=nand_info,
-        experimental_r108=r108_opt_in,
+        experimental_r108=legacy_opt_in,
+        maxcnt_supported=maxcnt_supported,
+        bootver=bootver,
     )
 
 
@@ -217,17 +240,17 @@ def print_compat_report(report: CompatReport) -> None:
         ui.info(f"NAND/SoC dmesg  | {report.nand_info}")
     print()
     if report.compatible and report.experimental_r108:
-        ui.warn("VERDICT: EXPERIMENTAL COMPATIBLE (R1.0.8 opt-in) — NOT YET HARDWARE-VERIFIED.")
-        ui.warn("Stock R1.0.8 has NOT been hardware-verified past 10 reboots (bootmaxcnt=10).")
+        ui.warn("VERDICT: EXPERIMENTAL COMPATIBLE (legacy boot-cfg opt-in) — NOT YET HARDWARE-VERIFIED.")
+        ui.warn("Pre-R1.0.33 / R1.0.8 stock builds have NOT been hardware-verified past 10 reboots (bootmaxcnt=10).")
         ui.warn("This mode skips `boot-cfg set_boot_max_cnt 255` and relies on `boot-cfg set_fw_dual 0`.")
         ui.info("After install, please confirm 12 consecutive reboots stay on OpenWrt and report the result + backed-up mtd4.bin SHA-256.")
     elif report.compatible:
         ui.ok("VERDICT: COMPATIBLE — unit matches the tested R1.0.33 reference profile.")
     else:
         ui.err("VERDICT: UNVERIFIED — DO NOT USE ZERO-UART INSTALL.")
-        if report.fw_profile == "r108":
-            ui.warn("Stock R1.0.8 lacks `boot-cfg set_boot_max_cnt` and is blocked by default.")
-            ui.info("An untested opt-in `--experimental-r108` flag is available for R1.0.8 owners willing to verify multi-reboot behavior (12 consecutive reboots).")
+        if report.fw_profile in ("r108", "r10x_legacy_bootcfg"):
+            ui.warn("This stock firmware's `/bin/boot-cfg` lacks `set_boot_max_cnt` and is blocked by default.")
+            ui.info("An untested opt-in `--experimental-r108` flag is available for R1.0.8 / pre-R1.0.33 owners willing to verify multi-reboot behavior (12 consecutive reboots).")
         ui.info("Otherwise use the manual UART/TFTP guide in INSTALL-UART.md (back up NAND first),")
         ui.info("or open a GitHub issue pasting the `check` output above.")
 
