@@ -4,6 +4,8 @@
 
 Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` on `mtd7`), leaving **Stock Bank 1** untouched. Every command below is labeled with where to run it (`[Host PC]`, `[Router — Stock Shell]`, `[Router — <RealTek> UART]`, or `[Router — OpenWrt]`).
 
+**Jump to:** [Before You Start](#before-you-start) · [Step 0: Provision](#step-0--unlock--provision-factory-unit-required-prerequisite) · [Credentials](#stock-default-credentials) · [Step 1: Backup & Stage](#step-1--back-up-stock-nand--stage-bootloader-stock-bank-0) · [Step 2: RAM-Boot (`<RealTek>`)](#step-2--ram-boot-openwrt-via-realtek-tftp) · [Step 3: Flash Bank 2](#step-3--flash-openwrt-to-bank-2-ram-booted-openwrt) · [Step 4: Activate Bank 2](#step-4--activate-bank-2-stock-bank-0) · [Step 5: Health Check](#step-5--first-boot--quick-health-check-openwrt-bank-2) · [Recovery](#direct-ram-boot--recovery) · [Troubleshooting](#troubleshooting)
+
 ---
 
 ## Before You Start
