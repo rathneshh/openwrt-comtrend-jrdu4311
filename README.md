@@ -111,12 +111,16 @@ Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` o
   # [Host PC]
   sudo apt update && sudo apt install -y tftp-hpa openssh-client sshpass iproute2 coreutils picocom
   ```
-- **Required files** (from the GitHub `v1.2.0` Release or built via [BUILD.md](BUILD.md)):
+- **Stage all 4 required files into ONE working directory (`~/jrdu-flash`)** and stay in `~/jrdu-flash` for the entire install (no directory hopping):
+  - `jrdu-install.sh` (copied from `tools/jrdu-install.sh`)
   - `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-initramfs-kernel.bin`
   - `openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin`
-  - `sha256sums` and `tools/jrdu-install.sh`
+  - `sha256sums`
   ```sh
-  # [Host PC] Verify downloaded/built images before starting
+  # [Host PC]
+  mkdir -p ~/jrdu-flash
+  # Copy tools/jrdu-install.sh and the v1.2.0 release (or built) images into ~/jrdu-flash, then:
+  cd ~/jrdu-flash
   sha256sum -c --ignore-missing sha256sums
   ```
 
@@ -139,19 +143,23 @@ Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` o
 
 ### Step 1 — Back Up Stock NAND & Stage Bootloader (Stock Bank 0)
 
-1. **`[Host PC]` Configure your Ethernet interface (`<eth-if>`, e.g. `enp3s0`) to `192.168.33.2/24`** (Stock Bank 0 listens on `192.168.33.1`), export `SSHPASS`, and copy `tools/jrdu-install.sh` over `ssh` stdin (Stock BusyBox has no `scp` server):
+1. **`[Host PC]` Define your shell helpers once inside `~/jrdu-flash`**, bring up `192.168.33.2/24`, and upload `./jrdu-install.sh` (Stock BusyBox has no `scp` server):
    ```sh
-   # [Host PC]
-   sudo ip link set <eth-if> up
-   sudo ip addr replace 192.168.33.2/24 dev <eth-if>
+   # [Host PC] (stay inside ~/jrdu-flash)
+   IF=<your-eth-if>                        # e.g. enp3s0 or enx... (find with: ip -br link)
+   export SSHPASS='YG*vd2!C2DL=LYXn3ni@'   # single quotes required for * and !
+   SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+   STOCK_SSH="sshpass -e ssh $SSH_OPTS root@192.168.33.1"
+   OWRT_SSH="ssh $SSH_OPTS root@192.168.10.1"
+   OWRT_SCP="scp -O $SSH_OPTS"
+
+   sudo ip link set "$IF" up
+   sudo ip addr replace 192.168.33.2/24 dev "$IF"
    ping -c 2 192.168.33.1
 
-   export SSHPASS='YG*vd2!C2DL=LYXn3ni@'
-   SSH="sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.33.1"
-
-   $SSH 'cat > /tmp/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh' < tools/jrdu-install.sh
+   $STOCK_SSH 'cat > /tmp/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh' < ./jrdu-install.sh
    ```
-   *(Single quotes are required around `SSHPASS` because the stock password contains `*` and `!`. If you prefer not to use `sshpass`, omit `sshpass -e` from `SSH` and enter the password manually. If stock SSH is not enabled yet, run `python3 -m http.server 8000` in the repo root on `[Host PC]` and `wget -O /tmp/jrdu-install.sh http://192.168.33.2:8000/tools/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh` on `[Router — Stock Shell]`.)*
+   *(If you prefer not to use `sshpass`, omit `sshpass -e` from `STOCK_SSH`. If stock SSH is not enabled yet, run `python3 -m http.server 8000` inside `~/jrdu-flash` on `[Host PC]` and `wget -O /tmp/jrdu-install.sh http://192.168.33.2:8000/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh` on `[Router — Stock Shell]`.)*
 
 2. **`[Router — Stock Shell]` Run the read-only pre-flight check:**
    ```sh
@@ -159,41 +167,40 @@ Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` o
    /tmp/jrdu-install.sh stock-check
    ```
 
-3. **`[Host PC]` Stream `mtd1..mtd11` + metadata directly off the switch over SSH** (`mtd1..mtd11` total `101 MiB`, which cannot fit in the switch's 64 MiB RAM `/tmp`; `mtd0` is intentionally skipped because its `< 1 MiB` HW-BCH region panics Stock Linux 3.10 if read from offset `0`):
+3. **`[Host PC]` Stream `mtd1..mtd11` + metadata directly off the switch into `./stock-backup/`** (`mtd1..mtd11` total `101 MiB`, which cannot fit in the switch's 64 MiB RAM `/tmp`; `mtd0` is intentionally skipped because its `< 1 MiB` HW-BCH region panics Stock Linux 3.10 if read from offset `0`):
    ```sh
-   # [Host PC] (reuses $SSH and $SSHPASS from Step 1.1)
-   mkdir -p ~/jrdu4311-stock-backup
+   # [Host PC]
+   mkdir -p ./stock-backup
 
-   $SSH 'boot-cfg get_all' > ~/jrdu4311-stock-backup/boot-cfg-get_all.txt
-   $SSH 'cat /proc/mtd'    > ~/jrdu4311-stock-backup/proc-mtd.txt
-   $SSH '[ -f /hw_setting/hw.bin ] && cat /hw_setting/hw.bin' > ~/jrdu4311-stock-backup/hw.bin || rm -f ~/jrdu4311-stock-backup/hw.bin
+   $STOCK_SSH 'boot-cfg get_all' > ./stock-backup/boot-cfg-get_all.txt
+   $STOCK_SSH 'cat /proc/mtd'    > ./stock-backup/proc-mtd.txt
+   $STOCK_SSH '[ -f /hw_setting/hw.bin ] && cat /hw_setting/hw.bin' > ./stock-backup/hw.bin || rm -f ./stock-backup/hw.bin
 
    for i in 1 2 3 4 5 6 7 8 9 10 11; do
      echo "Streaming mtd${i}..."
-     $SSH "/tmp/jrdu-install.sh stock-dump-part $i" > ~/jrdu4311-stock-backup/mtd${i}.bin
+     $STOCK_SSH "/tmp/jrdu-install.sh stock-dump-part $i" > ./stock-backup/mtd${i}.bin
    done
 
    # Verify every partition is non-zero and matches /proc/mtd, then record host SHA-256s
-   ls -lh ~/jrdu4311-stock-backup/
-   (cd ~/jrdu4311-stock-backup && sha256sum mtd*.bin boot-cfg-get_all.txt proc-mtd.txt > sha256sums && sha256sum -c sha256sums)
+   ls -lh ./stock-backup/
+   (cd ./stock-backup && sha256sum mtd*.bin boot-cfg-get_all.txt proc-mtd.txt > sha256sums && sha256sum -c sha256sums)
    ```
 
 4. **`[Router — Stock Shell]` Stage `CFG` and reboot** (stops `timelycheck`, sets `bootrstop=1`, `bootcnt=0`, `bootmaxcnt=255`, `is_fw_dual_image=0`, and keeps `bootbank=0` so Stock Bank 1 is never overwritten):
    ```sh
    # [Router — Stock Shell]
-   /tmp/jrdu-install.sh stock-stage-prep --backup-confirmed --yes
-   reboot
+   /tmp/jrdu-install.sh stock-stage-prep --backup-confirmed --yes && reboot
    ```
 
 ---
 
 ### Step 2 — RAM-Boot OpenWrt via `<RealTek>` TFTP
 
-1. **`[Host PC]` Switch `<eth-if>` to `192.168.1.2/24`** (`<RealTek>` listens on `192.168.1.6`):
+1. **`[Host PC]` Switch `$IF` to `192.168.1.2/24`** (`<RealTek>` listens on `192.168.1.6`):
    ```sh
    # [Host PC]
-   sudo ip addr del 192.168.33.2/24 dev <eth-if> 2>/dev/null || true
-   sudo ip addr replace 192.168.1.2/24 dev <eth-if>
+   sudo ip addr del 192.168.33.2/24 dev "$IF" 2>/dev/null || true
+   sudo ip addr replace 192.168.1.2/24 dev "$IF"
    ```
 
 2. **`[Router — <RealTek> UART]` Hold `ESC` during boot** until `<RealTek>` appears, then run each line separately:
@@ -217,21 +224,21 @@ Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` o
 
 ### Step 3 — Flash OpenWrt to Bank 2 (RAM-Booted OpenWrt)
 
-1. **`[Host PC]` Switch Ethernet to `192.168.10.2/24` and copy files via `scp -O`** (OpenSSH 9+ defaults to SFTP; `-O` forces legacy SCP for Dropbear):
+1. **`[Host PC]` Switch `$IF` to `192.168.10.2/24` and copy both files with `$OWRT_SCP`** (`-O` forces legacy SCP for Dropbear under OpenSSH 9+, and `$SSH_OPTS` avoids host-key conflicts between ephemeral `initramfs` and flashed OpenWrt):
    ```sh
    # [Host PC]
-   sudo ip addr del 192.168.1.2/24 dev <eth-if> 2>/dev/null || true
-   sudo ip addr replace 192.168.10.2/24 dev <eth-if>
+   sudo ip addr del 192.168.1.2/24 dev "$IF" 2>/dev/null || true
+   sudo ip addr replace 192.168.10.2/24 dev "$IF"
    ping -c 2 192.168.10.1
 
-   scp -O tools/jrdu-install.sh \
+   $OWRT_SCP ./jrdu-install.sh \
      openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin \
      root@192.168.10.1:/tmp/
    ```
 
-2. **`[Router — OpenWrt]` Verify SHA-256, run safety checks, and flash Bank 2** (flashes `ubi` `mtd9` first and `kernel` `mtd7` last with read-back SHA-256, then warm-reboots back into Stock Bank 0):
+2. **`[Router — OpenWrt]` Connect via `$OWRT_SSH` (or UART), verify SHA-256, run safety checks, and flash Bank 2** (flashes `ubi` `mtd9` first and `kernel` `mtd7` last with read-back SHA-256, then warm-reboots back into Stock Bank 0):
    ```sh
-   # [Router — OpenWrt] (via UART or ssh root@192.168.10.1)
+   # [Router — OpenWrt]
    sha256sum /tmp/openwrt-rtl819x-rtl8197f-comtrend_jrdu4311-squashfs-sysupgrade.bin
    chmod +x /tmp/jrdu-install.sh
    /tmp/jrdu-install.sh check
@@ -245,37 +252,36 @@ Installing OpenWrt writes **Bank 2** only (`ubi` on `mtd9` and `cr6c` `kernel` o
 
 ### Step 4 — Activate Bank 2 (Stock Bank 0)
 
-1. **`[Host PC]` Switch `<eth-if>` back to `192.168.33.2/24` and re-copy `tools/jrdu-install.sh`** to `/tmp/jrdu-install.sh` (the reboot cleared `/tmp`):
+1. **`[Host PC]` Switch `$IF` back to `192.168.33.2/24`, re-upload `./jrdu-install.sh`** (the reboot cleared `/tmp`), and clear `SSHPASS`:
    ```sh
-   # [Host PC] (re-export SSHPASS and SSH from Step 1.1 if you opened a new terminal)
-   sudo ip addr del 192.168.10.2/24 dev <eth-if> 2>/dev/null || true
-   sudo ip addr replace 192.168.33.2/24 dev <eth-if>
+   # [Host PC] (re-run the Step 1.1 helper exports if you opened a new terminal)
+   sudo ip addr del 192.168.10.2/24 dev "$IF" 2>/dev/null || true
+   sudo ip addr replace 192.168.33.2/24 dev "$IF"
    ping -c 2 192.168.33.1
 
-   $SSH 'cat > /tmp/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh' < tools/jrdu-install.sh
+   $STOCK_SSH 'cat > /tmp/jrdu-install.sh && chmod +x /tmp/jrdu-install.sh' < ./jrdu-install.sh
    unset SSHPASS
    ```
 
 2. **`[Router — Stock Shell]` Activate Bank 2 and reboot** (verifies `cr6c` magic on `linux2` and `hsqs` stub on `rootfs2` before setting `bootbank=1`):
    ```sh
    # [Router — Stock Shell]
-   /tmp/jrdu-install.sh stock-activate-bank2 --yes
-   reboot
+   /tmp/jrdu-install.sh stock-activate-bank2 --yes && reboot
    ```
 
 ---
 
 ### Step 5 — First Boot & Quick Health Check (OpenWrt Bank 2)
 
-1. **`[Host PC]` Switch `<eth-if>` back to `192.168.10.2/24`:**
+1. **`[Host PC]` Switch `$IF` back to `192.168.10.2/24`:**
    ```sh
    # [Host PC]
-   sudo ip addr del 192.168.33.2/24 dev <eth-if> 2>/dev/null || true
-   sudo ip addr replace 192.168.10.2/24 dev <eth-if>
+   sudo ip addr del 192.168.33.2/24 dev "$IF" 2>/dev/null || true
+   sudo ip addr replace 192.168.10.2/24 dev "$IF"
    ping -c 2 192.168.10.1
    ```
 
-2. **`[Router — OpenWrt]` Open LuCI at `http://192.168.10.1` or connect via `ssh root@192.168.10.1`**, verify system health, and set a root password:
+2. **`[Router — OpenWrt]` Open LuCI at `http://192.168.10.1` or connect via `$OWRT_SSH`**, verify system health, and set a root password:
 
 ```sh
 # [Router — OpenWrt]
@@ -290,6 +296,8 @@ passwd
 
 Expected: `jrdu4311-mac` applied factory MAC from `stock-setting2` (or `stock-setting`), `watchdog0/state` = `active`, `mtd9` ECC `0` / `0`, and both `ubus` calls return `"ok": true`. Open **`Status -> Power / PoE`** and **`Network -> Switch Features`** in LuCI.
 
+> **Note:** Once flashed OpenWrt is permanently installed, remove any stale `192.168.10.1` host key with `ssh-keygen -R 192.168.10.1` before using plain `ssh root@192.168.10.1`.
+
 ---
 
 ### Upgrading Existing OpenWrt & Direct RAM-Boot
@@ -303,8 +311,9 @@ Expected: `jrdu4311-mac` applied factory MAC from `stock-setting2` (or `stock-se
 
 | Symptom | Cause & Fix |
 |---|---|
-| `scp` fails with `sftp-server: not found` | OpenSSH 9+ defaults to SFTP; add **`-O`** (`scp -O ...`) to force legacy SCP with Dropbear. |
-| `scp` fails on Stock Bank 0 | Stock BusyBox has no `scp` server; pipe over `ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.33.1 'cat > /tmp/jrdu-install.sh' < tools/jrdu-install.sh` or use HTTP. |
+| `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!` | RAM-booted `initramfs` generates a fresh ephemeral Dropbear host key on each boot; use `$OWRT_SSH` / `$OWRT_SCP` (`$SSH_OPTS`) during install, then run `ssh-keygen -R 192.168.10.1` once permanently flashed. |
+| `scp` fails with `sftp-server: not found` | OpenSSH 9+ defaults to SFTP; use `$OWRT_SCP` (`scp -O ...`) to force legacy SCP with Dropbear. |
+| `scp` fails on Stock Bank 0 | Stock BusyBox has no `scp` server; pipe over `$STOCK_SSH 'cat > /tmp/jrdu-install.sh' < ./jrdu-install.sh` or use HTTP. |
 | `<RealTek>` does not catch `ESC` | Confirm `38400 8N1` with **flow control OFF**, check TX/RX wiring, and confirm `bootrstop=1` was set in Step 1. |
 | TFTP times out or stalls | Confirm host IP is `192.168.1.2/24` on Sockets 1–7, use `-m binary`, and allow UDP port 69 in host firewall (`ufw`). |
 | `jrdu-install.sh check` / `install` aborts | Intentional safety gate — nothing was written to flash. Read the `ERR:` message (e.g., run `stock-stage-prep` if `CFG` is not `maxcnt=0xff, dual=0x00`). |
