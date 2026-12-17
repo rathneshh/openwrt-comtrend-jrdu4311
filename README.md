@@ -153,7 +153,7 @@ sudo ./tools/jrdu-fwkit check
 *(Or check manually over Stock SSH / Telnet / UART before running any tool:)*
 
 ```sh
-uname -r                                # expect: 3.10.90
+cat /proc/sys/kernel/osrelease          # expect: 3.10.90 (fallback: cat /proc/version)
 head -n 2 /etc/version                  # expect: RTL819xD v1.0 -- Tue Sep 23 ... 2025 (R1.0.33)
 flash get SSH_ENABLE                    # expect: SSH_ENABLE=0 or SSH_ENABLE=1 (fails on R1.0.8)
 boot-cfg get_boot_max_cnt               # expect: numeric/value output (fails/prints usage on R1.0.8)

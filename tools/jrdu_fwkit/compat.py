@@ -46,9 +46,30 @@ def parse_proc_mtd(mtd_text: str) -> dict[str, tuple[int, int]]:
     }
 
 
+def parse_kernel_release(
+    proc_osrelease: str = "",
+    proc_version: str = "",
+    uname_r: str = "",
+) -> str:
+    """Extract kernel release preferring /proc (Stock BusyBox lacks uname)."""
+    for raw in (proc_osrelease,):
+        s = raw.strip().splitlines()[0].strip() if raw and raw.strip() else ""
+        if s and "not found" not in s.lower() and "no such file" not in s.lower():
+            return s
+    m = re.search(r"Linux\s+version\s+([^\s()]+)", proc_version or "")
+    if m:
+        return m.group(1)
+    u = uname_r.strip().splitlines()[0].strip() if uname_r and uname_r.strip() else ""
+    if u and "not found" not in u.lower() and "applet" not in u.lower():
+        return u
+    return "unknown"
+
+
 def evaluate_compat(
     *,
-    uname_r: str,
+    uname_r: str = "",
+    proc_osrelease: str = "",
+    proc_version: str = "",
     etc_version: str,
     ssh_enable_out: str,
     trunk_out: str,
@@ -62,8 +83,8 @@ def evaluate_compat(
 ) -> CompatReport:
     rows: list[CompatCheckRow] = []
 
-    # 1. Stock kernel version
-    kern = uname_r.strip() or "unknown"
+    # 1. Stock kernel version (/proc/sys/kernel/osrelease -> /proc/version -> uname -r)
+    kern = parse_kernel_release(proc_osrelease, proc_version, uname_r)
     kern_ok = "3.10.90" in kern
     rows.append(CompatCheckRow("Stock kernel", kern, REFERENCE_PROFILE["stock_kernel"], kern_ok))
 
@@ -146,7 +167,11 @@ def evaluate_compat(
 
 def probe_stock_compat(sw, *, experimental_r108: bool = False) -> CompatReport:
     """Run strictly read-only probes over Stock SSH (zero flash or NVRAM writes)."""
-    uname_r = sw.run("uname -r", timeout=15).out
+    proc_osrelease = sw.run("cat /proc/sys/kernel/osrelease 2>/dev/null || true", timeout=15).out
+    proc_version = sw.run("cat /proc/version 2>/dev/null || true", timeout=15).out
+    uname_r = ""
+    if not proc_osrelease.strip() and not proc_version.strip():
+        uname_r = sw.run("uname -r 2>/dev/null || true", timeout=15).out
     etc_ver = sw.run("cat /etc/version 2>/dev/null || true", timeout=15).out
     ssh_en = sw.run("flash get SSH_ENABLE 2>&1", timeout=15).out
     trunk = sw.run("flash get PORT_VLAN_TRUNK 2>&1", timeout=15).out
@@ -164,6 +189,8 @@ def probe_stock_compat(sw, *, experimental_r108: bool = False) -> CompatReport:
 
     return evaluate_compat(
         uname_r=uname_r,
+        proc_osrelease=proc_osrelease,
+        proc_version=proc_version,
         etc_version=etc_ver,
         ssh_enable_out=ssh_en,
         trunk_out=trunk,
@@ -217,7 +244,7 @@ def run_check(
     if dry_run:
         ui.header("JRDU4311 COMPATIBILITY CHECK (DRY-RUN)")
         ui.dry(f"connect read-only to {stock_user}@{host} (zero flash/NVRAM writes)")
-        ui.dry("probe uname -r, /etc/version, flash get SSH_ENABLE, /proc/cmdline, /proc/mtd, boot-cfg get_boot_max_cnt")
+        ui.dry("probe /proc/sys/kernel/osrelease, /proc/version, /etc/version, flash get SSH_ENABLE, /proc/cmdline, /proc/mtd, boot-cfg get_boot_max_cnt")
         if experimental_r108:
             ui.dry("experimental R1.0.8 opt-in enabled (allows R1.0.8 without SSH_ENABLE / get_boot_max_cnt)")
         return True

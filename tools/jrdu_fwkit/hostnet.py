@@ -75,6 +75,23 @@ def _vlan_ifname(base: str, vlan_id: int) -> str:
     return cand if len(cand) <= IFNAMSIZ_MAX else f"vlan{vlan_id}"
 
 
+NON_ETHERNET_PREFIXES = (
+    "wl",
+    "tailscale",
+    "wg",
+    "tun",
+    "tap",
+    "docker",
+    "veth",
+    "br-",
+    "virbr",
+)
+
+
+def is_candidate_ethernet(name: str) -> bool:
+    return bool(name) and name != "lo" and not name.startswith(NON_ETHERNET_PREFIXES)
+
+
 def list_ethernet_ifaces() -> list[str]:
     out = []
     for line in _ip("-o", "link", "show").splitlines():
@@ -82,7 +99,7 @@ def list_ethernet_ifaces() -> list[str]:
         if len(parts) < 2:
             continue
         name = parts[1].strip().split("@", 1)[0]
-        if name in ("lo",) or name.startswith(("wl", "docker", "br-", "virbr", "veth", "tun", "tap")):
+        if not is_candidate_ethernet(name):
             continue
         out.append(name)
     return out
