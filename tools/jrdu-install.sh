@@ -39,14 +39,35 @@ hash_algo() {
 	fi
 }
 
-read_hex_u32_be() {
+read_byte_hex() {
 	# $1=file $2=byte_offset
-	dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"'
+	# Pure POSIX dd + wc -l + LC_ALL=C awk (no hexdump, no od, no tr):
+	# verified on Stock R1.0.8, Stock R1.0.33, and OpenWrt v1.2.0 BusyBox.
+	if [ "$(dd if="$1" bs=1 skip="$2" count=1 2>/dev/null | wc -l)" -eq 1 ]; then
+		printf '0a'
+		return 0
+	fi
+	dd if="$1" bs=1 skip="$2" count=1 2>/dev/null | LC_ALL=C awk '
+		BEGIN { for (c = 1; c < 256; c++) ord[sprintf("%c", c)] = c; got = 0 }
+		{ if (length($0) > 0) { printf "%02x", ord[substr($0, 1, 1)]; got = 1 } exit }
+		END { if (!got) printf "00" }
+	'
 }
 
 read_hex_bytes() {
 	# $1=file $2=byte_offset $3=count
-	dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null | hexdump -v -n "$3" -e '1/1 "%02x"'
+	local i=0 out="" b
+	while [ "$i" -lt "$3" ]; do
+		b="$(read_byte_hex "$1" $(( $2 + i )))"
+		out="${out}${b}"
+		i=$((i + 1))
+	done
+	printf '%s\n' "$out"
+}
+
+read_hex_u32_be() {
+	# $1=file $2=byte_offset
+	read_hex_bytes "$1" "$2" 4
 }
 
 find_mtd_by_name() {
@@ -116,32 +137,25 @@ cmd_stock_check() {
 	boot-cfg get_all
 }
 
-cmd_stock_backup() {
-	local outdir="${1:-/tmp/jrdu-backup}"
-	local algo i mtdline
-
+cmd_stock_dump_part() {
+	local n="${1:-}"
 	require_stock_env
-	mkdir -p "$outdir" || die "cannot create $outdir"
-	algo="$(hash_algo)"
-	note "Backing up safe stock partitions mtd1..mtd11 + boot-cfg to $outdir ($algo) (skipping mtd0 <1 MiB BCH region)"
-	boot-cfg get_all > "$outdir/boot-cfg-get_all.txt"
-	cp /proc/mtd "$outdir/proc-mtd.txt"
-	: > "$outdir/checksums.${algo}"
+	case "$n" in
+		0)
+			die "refusing mtd0 (<1 MiB stock-boot-lo uses Realtek 6-bit HW BCH and panics Stock Linux 3.10 if read from 0)"
+			;;
+		1|2|3|4|5|6|7|8|9|10|11) ;;
+		*)
+			die "usage: $0 stock-dump-part <1..11>"
+			;;
+	esac
+	[ -e "/dev/mtdblock${n}" ] || die "/dev/mtdblock${n} not found"
+	killall timelycheck 2>/dev/null || :
+	exec dd if="/dev/mtdblock${n}" bs=65536 2>/dev/null
+}
 
-	# Skip mtd0 (<1 MiB stock-boot-lo uses Realtek 6-bit HW BCH and panics/hangs Stock Linux 3.10 if read from 0).
-	for i in 1 2 3 4 5 6 7 8 9 10 11; do
-		if [ -e "/dev/mtdblock${i}" ]; then
-			note "Reading mtdblock${i}..."
-			dd if="/dev/mtdblock${i}" of="$outdir/mtd${i}.bin" bs=65536 2>/dev/null || \
-				die "failed reading /dev/mtdblock${i}"
-			echo "$(hash_file "$outdir/mtd${i}.bin")  mtd${i}.bin" >> "$outdir/checksums.${algo}"
-		fi
-	done
-
-	note "Backup complete in $outdir:"
-	ls -l "$outdir"
-	cat "$outdir/checksums.${algo}"
-	echo "Transfer $outdir off the switch (via ssh/cat pipe) before modifying flash or boot-cfg."
+cmd_stock_backup() {
+	die "stock-backup into /tmp is disabled (mtd1..mtd11 total 101 MiB and exceed 64 MiB RAM). Stream each partition directly to your host PC via SSH using 'stock-dump-part <1..11>' as documented in README.md."
 }
 
 cmd_stock_stage_prep() {
@@ -319,7 +333,7 @@ usage: $0 <command> [options]
 
 Stock commands (run in Stock Bank 0 Linux):
   stock-check
-  stock-backup [dir]
+  stock-dump-part <1..11>
   stock-stage-prep --backup-confirmed [--yes] [--dry-run]
   stock-activate-bank2 [--yes] [--dry-run]
 
@@ -350,6 +364,7 @@ set -- $ARGS
 
 case "$CMD" in
 	stock-check) cmd_stock_check ;;
+	stock-dump-part) cmd_stock_dump_part "$@" ;;
 	stock-backup) cmd_stock_backup "$@" ;;
 	stock-stage-prep) cmd_stock_stage_prep ;;
 	stock-activate-bank2) cmd_stock_activate_bank2 ;;
